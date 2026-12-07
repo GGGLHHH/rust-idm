@@ -103,10 +103,12 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 
 ### 未发布(已在 master 上,随下一个补丁版本发出)
 
-- 依赖升大版本:sha2 0.10 → 0.11、base64 0.22 → 0.23、rand 0.8 → 0.10。它们都不出现在公开 API 里,行为不变;
-  下游的依赖树里会少几份重复版本。
-- rand 只开 `sys_rng`:refresh token 和密码盐直接取操作系统随机数(`SysRng`),不再靠别的依赖碰巧替
-  `password-hash` 打开旧版 `rand_core` 的操作系统随机源。
+- 依赖升大版本:sha2 0.10 → 0.11、base64 0.22 → 0.23、rand 0.8 → 0.10、argon2 0.5 → 0.6。它们都不出现在公开 API 里,
+  行为不变;下游的依赖树里会少几份重复版本。
+- argon2 0.6 的哈希格式和默认参数(argon2id、m=19456、t=2、p=1、16 字节盐、32 字节摘要)与 0.5 相同:库里已有的
+  哈希照常验得过,两个版本生成的哈希可以互相验证(`password_hasher` 里有一条用 0.5.3 生成的固定哈希做回归测试)。
+  盐由 `password-hash` 取操作系统随机数,取不到时 `hash` 返回 `IdmError::Internal`。
+- rand 只开 `sys_rng`:refresh token 直接取操作系统随机数(`SysRng`)。
 
 ### 0.7.1(工程化:edition 2024、依赖 feature 收窄、仓储实现按文件拆分;公开 API 与行为不变)
 

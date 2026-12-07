@@ -62,27 +62,21 @@ pub struct Argon2Hasher;
 impl PasswordHasher for Argon2Hasher {
     fn hash(&self, password: &str) -> Result<String, IdmError> {
         use argon2::Argon2;
-        use argon2::password_hash::{PasswordHasher as _, Salt, SaltString};
-        use rand::TryRng as _;
-        use rand::rngs::SysRng;
+        use argon2::password_hash::PasswordHasher as _;
+        use argon2::password_hash::phc::PasswordHash;
 
-        // 盐:推荐长度的操作系统随机字节。自己取、再交给 SaltString 编码,不经 password-hash 转出的
-        // rand_core(那是旧版本线,要靠别的依赖碰巧替它打开操作系统随机源的 feature 才有 `OsRng`)。
-        let mut salt_bytes = [0u8; Salt::RECOMMENDED_LENGTH];
-        SysRng
-            .try_fill_bytes(&mut salt_bytes)
-            .map_err(|e| IdmError::Internal(anyhow::anyhow!("取随机盐失败: {e}")))?;
-        let salt = SaltString::encode_b64(&salt_bytes)
-            .map_err(|e| IdmError::Internal(anyhow::anyhow!("盐编码失败: {e}")))?;
-        Argon2::default()
-            .hash_password(password.as_bytes(), &salt)
-            .map(|hash| hash.to_string())
-            .map_err(|e| IdmError::Internal(anyhow::anyhow!("argon2 hash 失败: {e}")))
+        // 盐由 password-hash 取:每次一份新的、推荐长度(16 字节)的操作系统随机数;取不到随机数时
+        // 这里返回错误,不会退回到固定的盐。
+        let hash: PasswordHash = Argon2::default()
+            .hash_password(password.as_bytes())
+            .map_err(|e| IdmError::Internal(anyhow::anyhow!("argon2 hash 失败: {e}")))?;
+        Ok(hash.to_string())
     }
 
     fn verify(&self, password: &str, phc_string: &str) -> Result<bool, IdmError> {
         use argon2::Argon2;
-        use argon2::password_hash::{PasswordHash, PasswordVerifier as _};
+        use argon2::password_hash::PasswordVerifier as _;
+        use argon2::password_hash::phc::PasswordHash;
 
         // PHC 解析失败 = 库里存了坏串 → Internal(原始措辞进日志);密码不匹配 → Ok(false)。
         let parsed = PasswordHash::new(phc_string)
@@ -132,6 +126,38 @@ mod tests {
         assert!(phc.starts_with("$argon2id$"), "应是 argon2id PHC 串: {phc}");
         assert!(hasher.verify("hunter42", &phc).unwrap());
         assert!(!hasher.verify("wrong", &phc).unwrap());
+    }
+
+    /// 库里已经存着的哈希必须一直验得过:这条 PHC 串是 argon2 0.5.3 用默认参数生成的,升级 argon2
+    /// 之后它验不过 = 所有老用户登不上。新哈希的参数也钉在这里:默认参数变了得是一个看得见的决定,
+    /// 不能是升级依赖顺带发生的。
+    #[test]
+    fn verifies_a_hash_stored_by_an_earlier_release_and_keeps_the_parameters() {
+        const STORED: &str = "$argon2id$v=19$m=19456,t=2,p=1$Q5Rsx4QDf1hQcrnKDfCKPA$8d4sEuN3q8MBftESSycxB+/tXH84JgJoJenF/3qT1Lw";
+        let hasher = Argon2Hasher;
+        assert!(
+            hasher
+                .verify("correct horse battery staple", STORED)
+                .unwrap()
+        );
+        assert!(
+            !hasher
+                .verify("correct horse battery stapler", STORED)
+                .unwrap()
+        );
+
+        let fresh = hasher.hash("correct horse battery staple").unwrap();
+        assert!(
+            fresh.starts_with("$argon2id$v=19$m=19456,t=2,p=1$"),
+            "argon2 的默认参数变了: {fresh}"
+        );
+        // 盐 16 字节、摘要 32 字节,base64 不带填充 → 22 / 43 个字符。
+        let mut fields = fresh.rsplit('$');
+        let digest = fields.next().unwrap();
+        let salt = fields.next().unwrap();
+        assert_eq!(digest.len(), 43, "摘要长度变了: {fresh}");
+        assert_eq!(salt.len(), 22, "盐的长度变了: {fresh}");
+        assert_ne!(fresh, STORED, "每次哈希都用新盐");
     }
 
     #[test]

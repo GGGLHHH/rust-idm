@@ -44,10 +44,10 @@ uuid = { version = "1", features = ["v7", "serde"] }
 time = { version = "0.3", features = ["serde"] }
 base64 = "0.23"
 
-argon2 = "0.5"
+argon2 = "0.6"
 jsonwebtoken = "9"
 sha2 = "0.11"
-# 只用操作系统的随机数源(refresh token、密码盐):关掉默认 feature,不要线程内的伪随机数发生器。
+# 只用操作系统的随机数源(refresh token):关掉默认 feature,不要线程内的伪随机数发生器。
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 
 [dev-dependencies]
