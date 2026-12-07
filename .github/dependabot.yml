@@ -8,6 +8,15 @@ updates:
     groups:
       minor-and-patch:
         update-types: [minor, patch]
+    # jsonwebtoken 的大版本不随每周的依赖升级走,要和下一个不兼容版本一起做:
+    # - 10 起必须用 feature 选加密后端。`aws_lc_rs` 在 Windows 上单独编译要装 NASM(或再显式打开
+    #   aws-lc-rs 的 `prebuilt-nasm`),`rust_crypto` 会带进有未修复公告的 `rsa`;
+    # - 12 起拒绝空的 HMAC 密钥,`from_secret` 返回 `Result`,`Hs256Tokens::new` 得改成可失败的
+    #   构造函数 —— 公开 API 变更。
+    # 后端和 API 定下来、开始做的时候删掉这一条。
+    ignore:
+      - dependency-name: jsonwebtoken
+        update-types: ["version-update:semver-major"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
