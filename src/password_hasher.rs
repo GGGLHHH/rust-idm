@@ -62,10 +62,18 @@ pub struct Argon2Hasher;
 impl PasswordHasher for Argon2Hasher {
     fn hash(&self, password: &str) -> Result<String, IdmError> {
         use argon2::Argon2;
-        use argon2::password_hash::rand_core::OsRng;
-        use argon2::password_hash::{PasswordHasher as _, SaltString};
+        use argon2::password_hash::{PasswordHasher as _, Salt, SaltString};
+        use rand::TryRng as _;
+        use rand::rngs::SysRng;
 
-        let salt = SaltString::generate(&mut OsRng);
+        // 盐:推荐长度的操作系统随机字节。自己取、再交给 SaltString 编码,不经 password-hash 转出的
+        // rand_core(那是旧版本线,要靠别的依赖碰巧替它打开操作系统随机源的 feature 才有 `OsRng`)。
+        let mut salt_bytes = [0u8; Salt::RECOMMENDED_LENGTH];
+        SysRng
+            .try_fill_bytes(&mut salt_bytes)
+            .map_err(|e| IdmError::Internal(anyhow::anyhow!("取随机盐失败: {e}")))?;
+        let salt = SaltString::encode_b64(&salt_bytes)
+            .map_err(|e| IdmError::Internal(anyhow::anyhow!("盐编码失败: {e}")))?;
         Argon2::default()
             .hash_password(password.as_bytes(), &salt)
             .map(|hash| hash.to_string())

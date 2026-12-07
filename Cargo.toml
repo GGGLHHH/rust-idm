@@ -42,12 +42,13 @@ async-trait = "0.1"
 uuid = { version = "1", features = ["v7", "serde"] }
 # serde:outbox payload 里带时间戳(`json!` 序列化 OffsetDateTime)。
 time = { version = "0.3", features = ["serde"] }
-base64 = "0.22"
+base64 = "0.23"
 
 argon2 = "0.5"
 jsonwebtoken = "9"
-sha2 = "0.10"
-rand = "0.8"
+sha2 = "0.11"
+# 只用操作系统的随机数源(refresh token、密码盐):关掉默认 feature,不要线程内的伪随机数发生器。
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 
 [dev-dependencies]
 # #[tokio::test] 要 macros;auth_service 的单元测试用 tokio::time::sleep。

@@ -101,6 +101,13 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 
 ## 版本变更
 
+### 未发布(已在 master 上,随下一个补丁版本发出)
+
+- 依赖升大版本:sha2 0.10 → 0.11、base64 0.22 → 0.23、rand 0.8 → 0.10。它们都不出现在公开 API 里,行为不变;
+  下游的依赖树里会少几份重复版本。
+- rand 只开 `sys_rng`:refresh token 和密码盐直接取操作系统随机数(`SysRng`),不再靠别的依赖碰巧替
+  `password-hash` 打开旧版 `rand_core` 的操作系统随机源。
+
 ### 0.7.1(工程化:edition 2024、依赖 feature 收窄、仓储实现按文件拆分;公开 API 与行为不变)
 
 公开 API(类型、方法签名、导出路径)和行为都没变,从 0.7.0 升上来不用改代码。下游可能感知到的只有三处:

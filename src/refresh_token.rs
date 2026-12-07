@@ -12,13 +12,17 @@ pub(crate) struct RefreshToken {
 }
 
 impl RefreshToken {
-    /// 32B CSPRNG → base64url 明文,并算好它的 hash。
+    /// 32B 操作系统随机数 → base64url 明文,并算好它的 hash。
+    ///
+    /// 操作系统的随机数源不可用时 panic:那种机器上任何密钥、令牌都不该发出去(和之前 `OsRng` 的行为一样)。
     pub(crate) fn generate() -> Self {
-        use rand::RngCore as _;
-        use rand::rngs::OsRng;
+        use rand::TryRng as _;
+        use rand::rngs::SysRng;
 
         let mut bytes = [0u8; 32];
-        OsRng.fill_bytes(&mut bytes);
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .expect("操作系统的随机数源不可用");
         let token = URL_SAFE_NO_PAD.encode(bytes);
         let hash = hash_token(&token);
         Self { token, hash }
