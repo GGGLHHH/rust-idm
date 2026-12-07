@@ -17,7 +17,7 @@ jobs:
     name: GitHub release
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # tag 和 Cargo.toml 的 version 必须一致(vX.Y.Z ↔ X.Y.Z);不一致直接失败,不建 release。
       - name: Check tag matches Cargo.toml version
         id: version
