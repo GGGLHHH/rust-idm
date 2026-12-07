@@ -47,7 +47,7 @@ base64 = "0.22"
 argon2 = "0.5"
 jsonwebtoken = "9"
 sha2 = "0.10"
-rand = "0.8"
+rand = "0.10"
 
 [dev-dependencies]
 # #[tokio::test] 要 macros;auth_service 的单元测试用 tokio::time::sleep。
