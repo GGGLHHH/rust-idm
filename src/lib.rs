@@ -51,26 +51,29 @@
 // Google Rust 风格指南:必须 panic 时用 expect("原因") 说明不变量,不用 unwrap。
 #![warn(clippy::unwrap_used)]
 
+mod auth_outcome;
 mod auth_service;
 mod auth_user;
 mod clock;
 mod hs256_tokens;
 mod idm_error;
 mod input;
+mod login_candidates;
 mod password_hasher;
 mod refresh_token;
 mod repo;
 mod tenant;
 mod token;
+mod user_view;
 
-pub use auth_service::{
-    AuthOutcome, AuthService, AuthServiceBuilder, LoginCandidates, LoginEntry, UserView,
-};
+pub use auth_outcome::AuthOutcome;
+pub use auth_service::{AuthService, AuthServiceBuilder};
 pub use auth_user::AuthUser;
 pub use clock::{Clock, SystemClock};
 pub use hs256_tokens::Hs256Tokens;
 pub use idm_error::{CredentialFailure, IdmError};
 pub use input::{ChangePasswordInput, LoginInput, RegisterInput, UpdateMeInput};
+pub use login_candidates::{LoginCandidates, LoginEntry};
 pub use password_hasher::{Argon2Hasher, FakeHasher, PasswordHasher};
 pub use repo::{
     InMemoryMemberRepo, InMemoryOutboxRepo, InMemoryRoleRepo, InMemorySessionRepo,
@@ -80,7 +83,8 @@ pub use repo::{
     TenantRepo, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
 };
 pub use tenant::{
-    MemberKey, MemberStatus, Membership, RoleScope, Tenant, TenantStatus, UnknownValue,
-    DEFAULT_TENANT_ID,
+    DEFAULT_TENANT_ID, MemberKey, MemberStatus, Membership, RoleScope, Tenant, TenantStatus,
+    UnknownValue,
 };
 pub use token::{TokenClaims, TokenSigner, TokenVerifier, VerifiedToken};
+pub use user_view::UserView;

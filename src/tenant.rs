@@ -295,7 +295,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::{
-        MemberKey, MemberStatus, Membership, RoleScope, Tenant, TenantStatus, DEFAULT_TENANT_ID,
+        DEFAULT_TENANT_ID, MemberKey, MemberStatus, Membership, RoleScope, Tenant, TenantStatus,
     };
     use crate::repo::NewTenant;
 

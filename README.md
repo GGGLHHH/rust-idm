@@ -101,6 +101,25 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 
 ## 版本变更
 
+### 0.7.1(工程化:edition 2024、依赖 feature 收窄、仓储实现按文件拆分;公开 API 与行为不变)
+
+公开 API(类型、方法签名、导出路径)和行为都没变,从 0.7.0 升上来不用改代码。下游可能感知到的只有三处:
+
+- **`rust-version` 1.88 → 1.94**。原先声明的 1.88 实际编不过 —— sqlx 0.9 / sea-query-sqlx 0.9 自己声明的 `rust-version` 就是 1.94,
+  更低的工具链 cargo 直接拒绝解析。现在写的是真实下限,由 CI 的 MSRV job 守着。
+- **edition 2021 → 2024**;开发 / CI 用的工具链(`rust-toolchain.toml`)1.94 → 1.100。
+- **不再替下游打开依赖的额外 feature**:sqlx 关掉默认 feature,`macros` / `migrate` 只留在 dev-dependencies;sea-query 关掉默认
+  feature(只留 `derive`、`backend-postgres`);sea-query-sqlx 不再重复声明运行时 / TLS。下游如果靠 feature 合并间接用到了
+  sqlx 的 `macros` / `migrate` / `any`,或 sea-query 的 mysql / sqlite 后端,要在自己的 `Cargo.toml` 里显式打开。
+
+内部结构(不影响下游):
+
+- 仓储实现按「一个仓储一个文件」拆开:`repo/memory.rs` → `repo/in_memory_<端口>_repo.rs` + `in_memory_support.rs`,
+  `repo/postgres.rs` → `repo/pg_<端口>_repo.rs` + `pg_support.rs`;`auth_service.rs` 的单元测试挪到 `auth_service_tests.rs`,
+  三个纯数据类型拆到 `user_view.rs` / `auth_outcome.rs` / `login_candidates.rs`。
+- 工程:`deny.toml` + CI 的 cargo-deny job(依赖的漏洞公告 / 许可证 / 来源)、`.github/dependabot.yml`、MSRV job、
+  `.github/workflows/release.yml`(推 tag 即校验版本、跑测试、建 release)。`Cargo.lock` 里有公告的传递依赖已升到修复版本。
+
 ### 0.7.0(按 Google Rust 风格指南修正 API;相对 0.6.x **破坏性**)
 
 0.6.0 没有打 tag,baserust 一直钉在提交 `00f4e4d`(0.6.0 + 多租户复审修复)上;下表把 `00f4e4d` 里已经带上的
@@ -189,6 +208,7 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 just test       # 单元测试 + 内存仓储的一致性契约(不要数据库)
 just test-pg    # + 内存↔Postgres 仓储对拍(要有在跑的 pg;默认连 baserust 本地 compose 的 pg,idm role)
 just lint       # rustfmt 检查(稳定版 + nightly)+ clippy -D warnings(和 CI 一样)
+just deny       # 依赖变了才跑:cargo-deny 查漏洞公告 / 许可证 / 来源(配置在 deny.toml;要联网,CI 每次都跑)
 ```
 
 `just lint` / `just fmt` 另外要 nightly 的 rustfmt(Google Rust 风格指南要求的三项格式化配置

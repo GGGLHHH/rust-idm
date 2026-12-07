@@ -16,16 +16,20 @@
 3. **仓储改动 = 内存和 PG 两个实现一起改,契约一起加**:`tests/idm_repo_conformance.rs` 的 `*_contract` 函数和
    `idm_tenant_contract` 模块(`both_backends!` 生成两个入口)是唯一真相源,内存 / PG 各跑一遍。
    只断言顺序、相对关系、可见性、错误类型,**不断言绝对时间戳**(PG `now()` ≠ 内存时钟)。
-   端口 trait 在 `src/repo/<端口>_repo.rs`,内存实现在 `src/repo/memory.rs`,PG 实现在 `src/repo/postgres.rs`(表 / 列名 `src/repo/schema.rs`)。
+   端口 trait 在 `src/repo/<端口>_repo.rs`,内存实现在 `src/repo/in_memory_<端口>_repo.rs`,PG 实现在 `src/repo/pg_<端口>_repo.rs`
+   (一个仓储一个文件;几个实现共用的件在 `in_memory_support.rs` / `pg_support.rs`,表 / 列名在 `schema.rs`)。
 4. **每个 PG 仓储方法加 `#[tracing::instrument(name = "pg.<表>.<方法>", skip_all)]`**:baserust 后台「系统监控」的
    数据库耗时就是按这个 span 统计的,不加就看不到。`skip_all`:参数里有用户数据,别进日志字段。
    每秒一轮的轮询(如 outbox 的 `poll_unpublished`)不加,否则空轮询刷屏。
 5. **事务**:一个原子单元 = 一个 trait 方法(方法内开事务);事务对象不进 trait 签名;内存实现先校验、后改状态。
 6. **迁移在 `migrations/`**:消费方拷进自己的 `migrations/idm` 跑(落哪个 schema 由 role 的 search_path 决定)。
    SQL 不写 schema 前缀。**已发布的迁移(`*.up.sql` / 无后缀)不许改**,要变就加新迁移;改了迁移,baserust 那边要同步拷贝。
-7. **发版**:改完升 `Cargo.toml` 的 `version`(`Cargo.lock` 跟着更新)、在 `README.md`「版本变更」写清不兼容项,
+7. **发版**:改完升 `Cargo.toml` 的 `version`(`Cargo.lock` 跟着更新)、在 `README.md`「版本变更」写清不兼容项(标题 `### X.Y.Z…`),
    打新 tag(`vX.Y.Z`,和 `version` 一致);baserust 改 `Cargo.toml` 的 tag(原先按 `rev` 钉的改回 `tag`)、更新 `Cargo.lock`,
    再在 baserust-stack 提交两边的新子模块指针(stack 的 CI 会核对子模块 = `Cargo.lock` 锁的提交)。
+   tag 推上去后 `.github/workflows/release.yml` 会校验 tag = `version`(不一致即失败)、跑 `cargo test --workspace --locked`,
+   再截 README「版本变更」里这一版的段落建 GitHub release(README 没写这一版也会失败)。合到 master 而 `version` 还没有
+   对应 tag 时,CI 的「Release tag reminder」只给警告、不失败(先合并、后打 tag 是正常顺序)。
 8. **注释、文档用中文**;代码标识符英文。代码风格见下文「代码风格」。
 9. **提交需许可**:未经明确同意不要 commit / push / 打 tag。
 
@@ -54,6 +58,12 @@
 - lint:`Cargo.toml` 的 `[lints]`(`unsafe_code = "forbid"`、`missing_docs`、`absolute_paths`、`must_use_candidate`、
   `missing_panics_doc`、`redundant_clone`、`exhaustive_enums` / `exhaustive_structs` 等)+ `clippy.toml` 的阈值(路径最多两段、测试里允许 unwrap / expect);
 - `lib.rs` 的 `#![warn(clippy::unwrap_used)]`:产品代码不许 `unwrap`,必须 panic 的用 `expect("不变量")` 并写 `# Panics`。
+- MSRV:`Cargo.toml` 的 `rust-version`(现为 1.94,由 sqlx 0.9 声明的 `rust-version` 决定)由 CI 的 MSRV job 守:
+  `cargo +<rust-version> check --lib --all-features --locked`。它和 `rust-toolchain.toml`(开发 / CI 用的版本)是两回事;
+  升依赖抬高了下限,就同步改 `rust-version`。
+- 供应链:`just deny`(= `cargo deny check`,配置在 `deny.toml`:有漏洞公告即失败、许可证白名单、只放行 crates.io)。
+  不在第 2 条「每个改动都过」的那组里 —— 依赖变了(动了 `Cargo.toml` / `Cargo.lock`)才需要在本机跑;CI 的 cargo-deny job
+  每次都跑,`.github/dependabot.yml` 每周提依赖升级。
 
 **要人守的**(评审时看):
 
@@ -69,7 +79,9 @@
 - `.parse()` / `.into()` / `collect()` / `sqlx::query_as*` 的结果在变量声明上标类型,不用 turbofish;
 - `for` 循环头里不放组合子链(先赋给有名字的变量);不用 `for_each`;
 - 文件 / 叶子模块按主要条目命名(`AuthService` → `auth_service.rs`),一个文件一个主要条目;非叶子模块(`lib.rs`、`repo/mod.rs`)只放声明和重新导出;
-- 锁中毒绝不读里面的数据:内存仓储的 `lock` 直接 panic(各 `InMemory*Repo` 的文档里写了 `# Panics`)。
+  单元测试比产品代码还长时挪到同目录的 `<模块>_tests.rs`,在原文件里用 `#[cfg(test)] #[path = "…"] mod tests;` 挂进来
+  (如 `auth_service_tests.rs`;不建 `<模块>/` 目录,原文件仍是叶子模块);
+- 锁中毒绝不读里面的数据:内存仓储的 `in_memory_support::lock` 直接 panic(各 `InMemory*Repo` 的文档里写了 `# Panics`)。
 
 **符合指南条款的例外情形**(每条都落在指南的明文例外 / 适用范围里,代码里也写了依据;别「顺手修掉」):
 
@@ -92,7 +104,7 @@
 - **直接导入的函数**:`tokio::time::sleep`(测试)——「Qualify calls to top-level functions with a module name」例外
   *"When the module name itself is prone to collisions"*(`time` 和 time crate 撞名)。
 - **按用途命名的叶子模块**:`input.rs`(四个输入结构体)、`tenant.rs`(租户领域类型)、`token.rs`(claim + 签验端口)、
-  `repo/memory.rs` / `repo/postgres.rs`(六个仓储实现)、`repo/schema.rs`(表 / 列标识)、`repo/event_payload.rs`(事件载荷函数)——
+  `repo/in_memory_support.rs` / `repo/pg_support.rs`(内存 / PG 仓储共用的件)、`repo/schema.rs`(表 / 列标识)、`repo/event_payload.rs`(事件载荷函数)——
   「Name source files and leaf modules after the primary user-defined item」原文 *"Leaf modules that are not primarily about any particular
   abstraction can be named as desired."*
 - **保留的缩写**(「Avoid abbreviations」例外 *"Common abbreviations found in Wikipedia"* / *"unlikely to be confusing to people outside of your project"*):
@@ -102,4 +114,4 @@
 
 ## 命令
 
-`just check` · `just test` · `just test-pg` · `just lint` · `just fmt` · `just fix` · `just watch`
+`just check` · `just test` · `just test-pg` · `just lint` · `just fmt` · `just fix` · `just deny` · `just watch`

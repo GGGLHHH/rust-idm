@@ -1,0 +1,60 @@
+name: Release
+
+# 推 `v*` tag 触发:tag 必须等于 Cargo.toml 的 version → 跑测试 → 截 README「版本变更」里这一版的段落 → 建 GitHub release。
+# 发版顺序见 AGENTS.md「发版」。注意:tag 指向的提交里要有本文件才会触发(补打在更早提交上的 tag 不会,那种要手工建 release)。
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: GitHub release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      # tag 和 Cargo.toml 的 version 必须一致(vX.Y.Z ↔ X.Y.Z);不一致直接失败,不建 release。
+      - name: Check tag matches Cargo.toml version
+        id: version
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::tag ${GITHUB_REF_NAME} does not match Cargo.toml version ${version} (expected tag v${version})"
+            exit 1
+          fi
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+      # 版本由仓库根的 rust-toolchain.toml 决定(和 ci.yml 一致)。
+      - name: Install toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --workspace --locked
+      # release notes = README.md「## 版本变更」下 `### <version>…` 那一段(含标题行,到下一个 `###` / `##` 为止,去掉尾部空行)。
+      # 版本号要整段匹配(0.5.0 不会匹配到 0.5.01 / 0.5.0-rc1)。截不到就失败:发版必须先在 README 写这一版的变更。
+      - name: Extract release notes from README
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          awk -v version="$VERSION" '
+            /^## / { in_changelog = ($0 ~ /^## 版本变更/); printing = 0 }
+            in_changelog && /^### / {
+              rest = substr($0, 5)
+              printing = (index(rest, version) == 1 && substr(rest, length(version) + 1, 1) !~ /[0-9A-Za-z.+-]/)
+            }
+            printing && /^[ \t]*$/ { held = held $0 "\n"; next }
+            printing { printf "%s", held; held = ""; print }
+          ' README.md > release-notes.md
+          if [ ! -s release-notes.md ]; then
+            echo "::error::README.md has no '### ${VERSION}' section under '## 版本变更'"
+            exit 1
+          fi
+          cat release-notes.md
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md

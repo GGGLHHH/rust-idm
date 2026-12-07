@@ -71,3 +71,46 @@ jobs:
             -c "grant create on database postgres to idm"
       - name: Test against Postgres
         run: just test-pg
+
+  # Cargo.toml 声明的最低 Rust 版本(rust-version)真的能编过:只查库本身,不含测试依赖。
+  msrv:
+    name: MSRV
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Read rust-version
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - name: Install toolchain
+        run: rustup toolchain install ${{ steps.msrv.outputs.version }} --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - name: Check
+        run: cargo +${{ steps.msrv.outputs.version }} check --lib --all-features --locked
+
+  # 依赖的漏洞公告 / 许可证 / 来源(配置在 deny.toml;本机 `just deny`)。
+  deny:
+    name: cargo-deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  # 发版提醒(不阻塞):合到 master 后,Cargo.toml 的 version 还没有对应的 `v<version>` tag 就给一条警告。
+  # 只警告、不失败:先合并、后打 tag 是正常顺序(见 AGENTS.md「发版」);tag 推上去后由 release.yml 校验并建 release。
+  release-tag:
+    name: Release tag reminder
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Warn when the Cargo.toml version has no tag
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if git rev-parse --quiet --verify "refs/tags/v${version}" > /dev/null; then
+            echo "tag v${version} exists"
+          else
+            echo "::warning title=Release tag missing::Cargo.toml version is ${version} but tag v${version} does not exist yet. Tag the release commit and push it: git tag v${version} <commit> && git push origin v${version}"
+          fi

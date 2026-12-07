@@ -94,8 +94,8 @@ impl TokenVerifier for Hs256Tokens {
 
 #[cfg(test)]
 mod tests {
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use jsonwebtoken::{EncodingKey, Header};
     use serde::Serialize;
     use serde_json::Value;

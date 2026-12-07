@@ -47,6 +47,11 @@ fix:
     cargo fmt --all
     cargo +nightly fmt --all -- --config {{google_fmt}}
 
+# 供应链检查(cargo-deny,配置在 deny.toml):漏洞公告 / 许可证 / 版本约束 / 来源。要联网拉公告库。
+# 依赖变了(动了 Cargo.toml / Cargo.lock)才需要跑;CI 的 cargo-deny job 每次都跑。没装:`cargo install cargo-deny --locked`。
+deny:
+    cargo deny check
+
 # 清理本 crate 的编译产物与增量缓存(保留依赖缓存)
 clean:
     cargo clean -p idm

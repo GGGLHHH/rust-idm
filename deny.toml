@@ -1,0 +1,47 @@
+# cargo-deny 配置:依赖的漏洞公告 / 许可证 / 版本约束 / 来源。
+# 本机跑 `just deny`(= `cargo deny check`,要联网拉公告库);CI 的 cargo-deny job 跑同一份。
+# 不在「每个改动都要过」的那组里:依赖变了(动了 Cargo.toml / Cargo.lock)才需要跑,CI 每次都会跑。
+
+# 依赖图按「全部 feature」算(含 pg-conformance 和 dev-dependencies),查得最全。
+[graph]
+all-features = true
+
+# —— 漏洞公告(RustSec advisory-db)——
+# 有公告即失败:漏洞、unsound、已无人维护(unmaintained,传递依赖也算)都按错误处理。
+# 确认不受影响的才放进 ignore,逐条写「公告号 + 为什么不受影响」;修掉以后把那一条删掉。
+[advisories]
+unmaintained = "all"
+# 锁文件里有被作者撤回(yanked)的版本同样失败:撤回通常意味着有严重缺陷,`cargo update -p <包>` 换掉即可。
+yanked = "deny"
+ignore = []
+
+# —— 许可证 ——
+# 白名单只列依赖图里**实际要用到**的许可证(`cargo deny --all-features list` 能看到全部出现过的);
+# 多选一(`A OR B`)的包只要有一个在白名单里就算通过,所以只出现在「OR」里的(Unlicense、BSL-1.0、
+# LGPL-2.1-or-later 等)不用列。新依赖带来白名单以外的许可证时,先确认能不能用再加进来。
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-3-Clause",        # subtle
+    "ISC",                 # ring、rustls-webpki、untrusted、simple_asn1(jsonwebtoken 的依赖)
+    "Unicode-3.0",         # icu_* 一族(url → idna 的 Unicode 数据)
+    "Zlib",                # foldhash
+    "CDLA-Permissive-2.0", # webpki-roots(Mozilla 根证书数据)
+]
+confidence-threshold = 0.8
+
+# —— 版本约束 ——
+# multiple-versions:同一个包的多个版本并存只警告(多数是传递依赖的版本分裂,要等上游合并)。
+# wildcards:不许写 `*` 这种不设上限的版本要求。
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+# —— 来源 ——
+# 只放行 crates.io;未知的 registry / git 依赖一律失败(防依赖被换成私有仓库或某个分叉)。
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

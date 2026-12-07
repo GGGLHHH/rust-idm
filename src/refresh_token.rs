@@ -1,7 +1,7 @@
 //! refresh token 原语:不透明随机串 + 落库用的 SHA-256。
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 
 /// 刚生成的 refresh token:明文给客户端,`hash` 落库。
 pub(crate) struct RefreshToken {
@@ -14,8 +14,8 @@ pub(crate) struct RefreshToken {
 impl RefreshToken {
     /// 32B CSPRNG → base64url 明文,并算好它的 hash。
     pub(crate) fn generate() -> Self {
-        use rand::rngs::OsRng;
         use rand::RngCore as _;
+        use rand::rngs::OsRng;
 
         let mut bytes = [0u8; 32];
         OsRng.fill_bytes(&mut bytes);

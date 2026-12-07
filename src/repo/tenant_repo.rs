@@ -50,7 +50,7 @@ pub trait TenantRepo: Send + Sync {
 
     /// 改名(slug 不可改)。发 `tenant.updated`。不存在 / 已软删 → `NotFound`。
     async fn update_name(&self, id: Uuid, name: &str, by: Option<&str>)
-        -> Result<Tenant, IdmError>;
+    -> Result<Tenant, IdmError>;
 
     /// 停用 / 恢复。发 `tenant.updated`(含 status)。不存在 / 已软删 → `NotFound`。
     /// **不吊销会话**:调用方(service)再调 `SessionRepo::revoke_for_tenant`。

@@ -1,6 +1,6 @@
 //! outbox 事件 payload 的形状(内存 / PG 两种实现共用,保证形状一致)。
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use super::user_repo::User;

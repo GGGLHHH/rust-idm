@@ -7,10 +7,10 @@
 //! PG 入口:`just test-pg`(需 DATABASE_URL 连 idm role + 跑着的 pg)。
 
 use idm::{
-    IdmError, ListPage, ListResult, MemberKey, MemberRepo, MemberStatus, Membership, NewRole,
-    NewTenant, NewUser, OutboxRecord, OutboxRepo, RoleGrant, RoleRepo, RoleScope, SessionRepo,
-    SortDirection, TenantRepo, TenantStatus, UserListFilter, UserListRow, UserRepo, UserSortBy,
-    DEFAULT_TENANT_ID,
+    DEFAULT_TENANT_ID, IdmError, ListPage, ListResult, MemberKey, MemberRepo, MemberStatus,
+    Membership, NewRole, NewTenant, NewUser, OutboxRecord, OutboxRepo, RoleGrant, RoleRepo,
+    RoleScope, SessionRepo, SortDirection, TenantRepo, TenantStatus, UserListFilter, UserListRow,
+    UserRepo, UserSortBy,
 };
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
@@ -142,24 +142,30 @@ async fn idm_repo_contract(
         .create(alice.id, None, "tokhash1", future, Some("sys"))
         .await
         .unwrap();
-    assert!(sessions
-        .find_active("tokhash1", now)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        sessions
+            .find_active("tokhash1", now)
+            .await
+            .unwrap()
+            .is_some()
+    );
     // 过期(now 推到 expires 之后)→ 不活跃
-    assert!(sessions
-        .find_active("tokhash1", future + Duration::seconds(1))
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        sessions
+            .find_active("tokhash1", future + Duration::seconds(1))
+            .await
+            .unwrap()
+            .is_none()
+    );
     // revoke → 不活跃
     sessions.revoke(session.id).await.unwrap();
-    assert!(sessions
-        .find_active("tokhash1", now)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        sessions
+            .find_active("tokhash1", now)
+            .await
+            .unwrap()
+            .is_none()
+    );
     // revoke_all:撤销该用户全部
     sessions
         .create(alice.id, None, "tokhash2", future, None)
@@ -170,16 +176,20 @@ async fn idm_repo_contract(
         .await
         .unwrap();
     sessions.revoke_all(alice.id, None).await.unwrap();
-    assert!(sessions
-        .find_active("tokhash2", now)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(sessions
-        .find_active("tokhash3", now)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        sessions
+            .find_active("tokhash2", now)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        sessions
+            .find_active("tokhash3", now)
+            .await
+            .unwrap()
+            .is_none()
+    );
 
     // ── update + update_password + soft_delete(幂等)──
     let updated = users
@@ -707,18 +717,20 @@ async fn idm_outbox_contract(
     outbox.mark_published(&[rows[0].id]).await.unwrap();
 
     // ── 回滚:重名 create_with_roles 失败 → 无残留 ──
-    assert!(users
-        .create_with_roles(
-            NewUser {
-                username: "erin",
-                email: None,
-                password_hash: "h"
-            },
-            &[],
-            None
-        )
-        .await
-        .is_err());
+    assert!(
+        users
+            .create_with_roles(
+                NewUser {
+                    username: "erin",
+                    email: None,
+                    password_hash: "h"
+                },
+                &[],
+                None
+            )
+            .await
+            .is_err()
+    );
     assert!(outbox.poll_unpublished(100).await.unwrap().is_empty());
 
     // ── 回滚:非法 role_id 的 create_with_roles 失败 → 无残留,且两后端同一 NotFound 变体 ──
@@ -876,12 +888,14 @@ mod idm_tenant_contract {
         assert_eq!(acme.slug, "acme");
         assert_eq!(acme.status, TenantStatus::Active);
         assert!(acme.deleted_at.is_none());
-        assert!(repos
-            .members
-            .memberships_for_user(alice.id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            repos
+                .members
+                .memberships_for_user(alice.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         let membership = repos
             .members
@@ -907,24 +921,28 @@ mod idm_tenant_contract {
         assert_eq!(memberships[0].roles, vec!["t_admin".to_string()]);
 
         // get:成员 Some、非成员 None
-        assert!(repos
-            .members
-            .get(MemberKey {
-                tenant_id: acme.id,
-                user_id: alice.id
-            })
-            .await
-            .unwrap()
-            .is_some());
-        assert!(repos
-            .members
-            .get(MemberKey {
-                tenant_id: acme.id,
-                user_id: bob.id
-            })
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            repos
+                .members
+                .get(MemberKey {
+                    tenant_id: acme.id,
+                    user_id: alice.id
+                })
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            repos
+                .members
+                .get(MemberKey {
+                    tenant_id: acme.id,
+                    user_id: bob.id
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // 重复加 → Conflict;不存在的租户 → NotFound;非法 role_id → NotFound(且不留半截)
         assert!(matches!(
@@ -969,15 +987,17 @@ mod idm_tenant_contract {
                 .await,
             Err(IdmError::NotFound)
         ));
-        assert!(repos
-            .members
-            .get(MemberKey {
-                tenant_id: acme.id,
-                user_id: bob.id
-            })
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            repos
+                .members
+                .get(MemberKey {
+                    tenant_id: acme.id,
+                    user_id: bob.id
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
 
         // list_by_tenant:只有 alice
         let page = repos
@@ -1257,12 +1277,14 @@ mod idm_tenant_contract {
             )
             .await
             .unwrap();
-        assert!(repos
-            .members
-            .memberships_for_user(alice.id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            repos
+                .members
+                .memberships_for_user(alice.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         // 只影响 alice
         assert_eq!(
             repos
@@ -1621,17 +1643,19 @@ mod idm_tenant_contract {
         let mut got = repos.roles.roles_for_user(alice.id).await.unwrap();
         got.sort();
         assert_eq!(got, vec!["sa".to_string(), "ta".to_string()]);
-        assert!(repos
-            .members
-            .get(MemberKey {
-                tenant_id: tenant.id,
-                user_id: alice.id
-            })
-            .await
-            .unwrap()
-            .unwrap()
-            .roles
-            .is_empty());
+        assert!(
+            repos
+                .members
+                .get(MemberKey {
+                    tenant_id: tenant.id,
+                    user_id: alice.id
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .roles
+                .is_empty()
+        );
     }
 
     pub(crate) async fn member_roles_are_per_tenant(repos: Repos) {
@@ -1733,12 +1757,14 @@ mod idm_tenant_contract {
         assert_eq!(roles_in(tenant1.id).await, vec!["t_admin".to_string()]);
         assert_eq!(roles_in(tenant2.id).await, vec!["t_user".to_string()]);
         // 租户角色不进平台角色
-        assert!(repos
-            .roles
-            .roles_for_user(alice.id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            repos
+                .roles
+                .roles_for_user(alice.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
 
         // set_roles 全量替换只动 t1;结果按名排序
         repos
@@ -1828,15 +1854,17 @@ mod idm_tenant_contract {
             )
             .await
             .unwrap();
-        assert!(repos
-            .members
-            .get(MemberKey {
-                tenant_id: tenant1.id,
-                user_id: alice.id
-            })
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            repos
+                .members
+                .get(MemberKey {
+                    tenant_id: tenant1.id,
+                    user_id: alice.id
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             tenant_ids(&repos.members.memberships_for_user(alice.id).await.unwrap()),
             vec![tenant2.id]
@@ -2148,41 +2176,47 @@ mod idm_tenant_contract {
             })
             .await
             .unwrap();
-        assert!(repos
-            .members
-            .add(
-                MemberKey {
-                    tenant_id: tenant.id,
-                    user_id: alice.id
-                },
-                &[],
-                None
-            )
-            .await
-            .is_err());
-        assert!(repos
-            .members
-            .set_roles(
-                MemberKey {
-                    tenant_id: tenant.id,
-                    user_id: alice.id
-                },
-                &[Uuid::now_v7()],
-                None
-            )
-            .await
-            .is_err());
-        assert!(repos
-            .tenants
-            .create(
-                NewTenant {
-                    slug: "acme",
-                    name: "dup"
-                },
-                None
-            )
-            .await
-            .is_err());
+        assert!(
+            repos
+                .members
+                .add(
+                    MemberKey {
+                        tenant_id: tenant.id,
+                        user_id: alice.id
+                    },
+                    &[],
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            repos
+                .members
+                .set_roles(
+                    MemberKey {
+                        tenant_id: tenant.id,
+                        user_id: alice.id
+                    },
+                    &[Uuid::now_v7()],
+                    None
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            repos
+                .tenants
+                .create(
+                    NewTenant {
+                        slug: "acme",
+                        name: "dup"
+                    },
+                    None
+                )
+                .await
+                .is_err()
+        );
         assert!(take(tenant.id).await.is_empty());
         repos
             .tenants
@@ -2297,15 +2331,17 @@ mod idm_tenant_contract {
             )
             .await
             .unwrap();
-        assert!(repos
-            .members
-            .get(MemberKey {
-                tenant_id: acme.id,
-                user_id: bob.id
-            })
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            repos
+                .members
+                .get(MemberKey {
+                    tenant_id: acme.id,
+                    user_id: bob.id
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
         let rows = repos.outbox.poll_unpublished(100).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].event_type, "user.created");
@@ -2326,12 +2362,14 @@ mod idm_tenant_contract {
             )
             .await
             .unwrap();
-        assert!(repos
-            .members
-            .memberships_for_user(carol.id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            repos
+                .members
+                .memberships_for_user(carol.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let gone = repos
             .tenants
             .create(
@@ -2358,12 +2396,14 @@ mod idm_tenant_contract {
             )
             .await
             .unwrap();
-        assert!(repos
-            .members
-            .memberships_for_user(dave.id)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            repos
+                .members
+                .memberships_for_user(dave.id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
         repos.drain_outbox().await;
 
         // 角色不存在 → NotFound,账号也不留、不发事件
@@ -2383,12 +2423,14 @@ mod idm_tenant_contract {
                 .await,
             Err(IdmError::NotFound)
         ));
-        assert!(repos
-            .users
-            .find_by_identifier("erin")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            repos
+                .users
+                .find_by_identifier("erin")
+                .await
+                .unwrap()
+                .is_none()
+        );
         // 用户名冲突 → Conflict,不留成员关系
         assert!(matches!(
             repos
@@ -2444,12 +2486,14 @@ mod idm_tenant_contract {
                 .await,
             Err(IdmError::NotFound)
         ));
-        assert!(repos
-            .sessions
-            .find_active("h-unknown", OffsetDateTime::now_utc())
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            repos
+                .sessions
+                .find_active("h-unknown", OffsetDateTime::now_utc())
+                .await
+                .unwrap()
+                .is_none()
+        );
         let session = repos
             .sessions
             .create(alice.id, Some(DEFAULT_TENANT_ID), "h-default", future, None)
@@ -2483,11 +2527,13 @@ mod idm_tenant_contract {
         );
         assert_eq!(session.tenant_id, Some(tenant.id));
         repos.tenants.soft_delete(tenant.id, None).await.unwrap();
-        assert!(repos
-            .sessions
-            .create(alice.id, Some(tenant.id), "h-deleted", future, None)
-            .await
-            .is_ok());
+        assert!(
+            repos
+                .sessions
+                .create(alice.id, Some(tenant.id), "h-deleted", future, None)
+                .await
+                .is_ok()
+        );
     }
 
     /// 租户软删后,对其成员关系的写(set_status / set_roles / touch_last_used / remove)一律 NotFound,
@@ -2732,15 +2778,17 @@ mod idm_tenant_contract {
                 .await,
             Err(IdmError::NotFound)
         ));
-        assert!(repos
-            .members
-            .get(MemberKey {
-                tenant_id: tenant.id,
-                user_id: carol.id
-            })
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            repos
+                .members
+                .get(MemberKey {
+                    tenant_id: tenant.id,
+                    user_id: carol.id
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
         assert!(repos.outbox.poll_unpublished(100).await.unwrap().is_empty());
 
         // alice、bob 都是成员;bob 之后软删 → 列表与 total 只剩 alice
@@ -2995,12 +3043,14 @@ mod idm_tenant_contract {
             !repos.sessions.revoke(Uuid::now_v7()).await.unwrap(),
             "不存在 → false"
         );
-        assert!(repos
-            .sessions
-            .find_active("h-revoke", now)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            repos
+                .sessions
+                .find_active("h-revoke", now)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
 
     /// 同一批用例生成内存入口(默认 cargo test)和 PG 入口(pg-conformance)。
@@ -3127,8 +3177,8 @@ mod pg {
         MemberKey, NewRole, NewTenant, NewUser, OutboxRepo, PgMemberRepo, PgOutboxRepo, PgRoleRepo,
         PgSessionRepo, PgTenantRepo, PgUserRepo, RoleGrant,
     };
-    use sqlx::migrate::Migrator;
     use sqlx::PgPool;
+    use sqlx::migrate::Migrator;
     use uuid::Uuid;
 
     use super::idm_repo_contract;
@@ -3402,7 +3452,7 @@ mod pg {
     /// 有效会话(账号是默认租户成员)回填默认租户,已吊销 / 非成员的会话保持 NULL。
     #[sqlx::test(migrations = false)]
     async fn migration_backfills_default_tenant(pool: PgPool) -> sqlx::Result<()> {
-        use idm::{MemberRepo, RoleRepo, DEFAULT_TENANT_ID};
+        use idm::{DEFAULT_TENANT_ID, MemberRepo, RoleRepo};
 
         sqlx::query("create schema if not exists idm")
             .execute(&pool)
@@ -3617,7 +3667,7 @@ mod pg {
     #[sqlx::test(migrations = false)]
     async fn migration_0004_down_restores_default_tenant_roles(pool: PgPool) -> sqlx::Result<()> {
         use idm::{
-            MemberRepo, MemberStatus, RoleRepo, RoleScope, TenantRepo, UserRepo, DEFAULT_TENANT_ID,
+            DEFAULT_TENANT_ID, MemberRepo, MemberStatus, RoleRepo, RoleScope, TenantRepo, UserRepo,
         };
 
         bootstrap_idm(&pool)
@@ -3991,11 +4041,13 @@ mod pg {
             .mark_published(&[remaining[0].id])
             .await
             .expect("mark second");
-        assert!(outbox
-            .poll_unpublished(10)
-            .await
-            .expect("poll empty")
-            .is_empty());
+        assert!(
+            outbox
+                .poll_unpublished(10)
+                .await
+                .expect("poll empty")
+                .is_empty()
+        );
         Ok(())
     }
 }

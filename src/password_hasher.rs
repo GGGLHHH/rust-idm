@@ -61,9 +61,9 @@ pub struct Argon2Hasher;
 
 impl PasswordHasher for Argon2Hasher {
     fn hash(&self, password: &str) -> Result<String, IdmError> {
+        use argon2::Argon2;
         use argon2::password_hash::rand_core::OsRng;
         use argon2::password_hash::{PasswordHasher as _, SaltString};
-        use argon2::Argon2;
 
         let salt = SaltString::generate(&mut OsRng);
         Argon2::default()
@@ -73,8 +73,8 @@ impl PasswordHasher for Argon2Hasher {
     }
 
     fn verify(&self, password: &str, phc_string: &str) -> Result<bool, IdmError> {
-        use argon2::password_hash::{PasswordHash, PasswordVerifier as _};
         use argon2::Argon2;
+        use argon2::password_hash::{PasswordHash, PasswordVerifier as _};
 
         // PHC 解析失败 = 库里存了坏串 → Internal(原始措辞进日志);密码不匹配 → Ok(false)。
         let parsed = PasswordHash::new(phc_string)
