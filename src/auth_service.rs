@@ -546,11 +546,15 @@ where
     M: MemberRepo,
 {
     /// 用 HS256 对称密钥设签验端口(签发和验证同一把密钥)。与 `signer` / `verifier` 二选一。
-    pub fn hs256_secret(mut self, secret: &str) -> Self {
-        let tokens = Hs256Tokens::new(secret);
+    ///
+    /// # Errors
+    ///
+    /// `secret` 为空 → `IdmError::Internal`(见 [`Hs256Tokens::try_new`])。
+    pub fn hs256_secret(mut self, secret: &str) -> Result<Self, IdmError> {
+        let tokens = Hs256Tokens::try_new(secret)?;
         self.signer = Some(Box::new(tokens.clone()));
         self.verifier = Some(Box::new(tokens));
-        self
+        Ok(self)
     }
 
     /// 自定义签发端口(RS256 / KMS / 自定义 claims)。分进程时 idm 侧持私钥用。

@@ -24,7 +24,7 @@ allow = [
     "MIT",
     "Apache-2.0",
     "BSD-3-Clause",        # subtle
-    "ISC",                 # ring、rustls-webpki、untrusted、simple_asn1(jsonwebtoken 的依赖)
+    "ISC",                 # ring、rustls-webpki、untrusted、aws-lc-rs / aws-lc-sys(jsonwebtoken 的加密后端)
     "Unicode-3.0",         # icu_* 一族(url → idna 的 Unicode 数据)
     "Zlib",                # foldhash
     "CDLA-Permissive-2.0", # webpki-roots(Mozilla 根证书数据)

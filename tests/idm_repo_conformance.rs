@@ -3601,6 +3601,7 @@ mod pg {
                 PgMemberRepo::new(pool.clone()),
             )
             .hs256_secret("secret")
+            .unwrap()
             .hasher(FakeHasher)
             .signup_roles(no_signup_roles)
             .build(),

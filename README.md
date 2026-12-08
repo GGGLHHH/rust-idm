@@ -23,10 +23,10 @@
 
 ```toml
 [dependencies]
-idm = { git = "https://github.com/GGGLHHH/rust-idm", tag = "v0.7.0" }
+idm = { git = "https://github.com/GGGLHHH/rust-idm", tag = "v0.8.0" }
 ```
 
-> `v0.7.0` 这个 tag **发版后**才存在(目前已有的 tag 只到 `v0.5.1`,0.6.0 没打过 tag);发版前要用当前代码,按提交钉住:
+> 发过版的按 tag 钉。要用 master 上还没发版的提交,按提交钉住:
 > `idm = { git = "https://github.com/GGGLHHH/rust-idm", rev = "<提交>" }`。
 
 实现仓储端口(或直接用自带的 `InMemory*` / `Pg*`),用 builder 建一个 `AuthService`,在自己的 handler 里调用。
@@ -43,7 +43,7 @@ type DynAuthService =
 
 let auth: Arc<DynAuthService> = Arc::new(
     AuthService::builder(users, sessions, roles, members) // 成员仓储必填:多租户恒开
-        .hs256_secret(&jwt_secret)                          // 或 .signer(…) + .verifier(…)
+        .hs256_secret(&jwt_secret)?                         // 空密钥 → Err;或 .signer(…) + .verifier(…)
         .access_ttl(Duration::minutes(15))                  // 默认就是 15 分钟 / 7 天
         .refresh_ttl(Duration::days(7))
         .build(),
@@ -101,8 +101,24 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 
 ## 版本变更
 
-### 未发布(已在 master 上,随下一个补丁版本发出)
+### 0.8.0(jsonwebtoken 12、HS256 密钥为空时装配报错;相对 0.7.x **破坏性**)
 
+不兼容的只有默认的 HS256 签验端口这一处。自己实现 `TokenSigner` / `TokenVerifier` 的消费方(如 baserust,用 EdDSA)不用改代码。
+
+| 0.7.x | 0.8.0 |
+|---|---|
+| `Hs256Tokens::new(secret) -> Self` | `Hs256Tokens::try_new(secret) -> Result<Self, IdmError>`;空密钥 → `IdmError::Internal` |
+| `AuthServiceBuilder::hs256_secret(secret) -> Self` | 返回 `Result<Self, IdmError>`,链式调用里加 `?`:`.hs256_secret(&secret)?.build()` |
+
+- **jsonwebtoken 9 → 12**。12 拒绝空的 HMAC 密钥(空密钥签的 token 谁都能伪造),所以上面两处改成可失败,装配时就报错。
+  token 的格式没变:同一组 claim 两个版本签出来的 token 逐字节相同,9 签的照常验得过(`hs256_tokens` 里有一条 9.3.1 签的
+  固定 token 做回归测试)—— 升级不会让在线会话失效。
+- **加密后端固定为 aws-lc-rs**(jsonwebtoken 10 起必须用 feature 选后端)。下游会感知到的:
+  - 自己也依赖 jsonwebtoken 的,要选同一个后端(`features = ["aws_lc_rs"]`)。同一份 jsonwebtoken 的 feature 会合并,
+    `aws_lc_rs` 和 `rust_crypto` 同时打开时没有默认后端,签发 / 验签会 panic(除非自己先调 `CryptoProvider::install_default`)。
+  - Windows x86-64 上 aws-lc 的汇编要 NASM。本库打开了 aws-lc-rs 的 `prebuilt-nasm`:机器上没装 NASM 时用上游随包发布的
+    预编译目标文件(装了就仍用 NASM);不想用预编译文件,装 NASM 或设环境变量 `AWS_LC_SYS_PREBUILT_NASM=0`。
+  - 不再打开 jsonwebtoken 的 `use_pem`(本库只用对称密钥)。靠 feature 合并间接用到 PEM 读取的,要在自己的 `Cargo.toml` 里显式打开。
 - 依赖升大版本:sha2 0.10 → 0.11、base64 0.22 → 0.23、rand 0.8 → 0.10、argon2 0.5 → 0.6。它们都不出现在公开 API 里,
   行为不变;下游的依赖树里会少几份重复版本。
 - argon2 0.6 的哈希格式和默认参数(argon2id、m=19456、t=2、p=1、16 字节盐、32 字节摘要)与 0.5 相同:库里已有的

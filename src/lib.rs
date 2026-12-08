@@ -33,6 +33,7 @@
 //! let no_signup_roles: [&str; 0] = [];
 //! let auth = AuthService::builder(Arc::new(users), sessions, roles, members)
 //!     .hs256_secret("dev-secret")
+//!     .unwrap() // 空密钥 → `Err(IdmError::Internal)`
 //!     .hasher(FakeHasher)
 //!     .signup_roles(no_signup_roles)
 //!     .build();

@@ -77,6 +77,7 @@ fn isolated_service()
         InMemoryMemberRepo::new(),
     )
     .hs256_secret("secret")
+    .unwrap()
     .hasher(FakeHasher)
     .signup_roles(NO_SIGNUP_ROLES)
     .build()
@@ -95,6 +96,21 @@ fn builder_without_token_ports_panics() {
     .build();
 }
 
+/// 空密钥在装配时就报错(`hs256_secret` 返回 `Err`),不会建出一个 token 谁都能伪造的服务。
+#[test]
+fn builder_rejects_an_empty_hs256_secret() {
+    let builder = AuthService::builder(
+        InMemoryUserRepo::new(),
+        InMemorySessionRepo::new(),
+        InMemoryRoleRepo::new(),
+        InMemoryMemberRepo::new(),
+    );
+    assert!(matches!(
+        builder.hs256_secret(""),
+        Err(IdmError::Internal(_))
+    ));
+}
+
 /// 下游运行时二选一实现时的实例化方式。
 type DynAuthService =
     AuthService<Arc<dyn UserRepo>, Arc<dyn SessionRepo>, Arc<dyn RoleRepo>, Arc<dyn MemberRepo>>;
@@ -107,7 +123,7 @@ async fn service_accepts_trait_objects_for_runtime_choice() {
     let roles: Arc<dyn RoleRepo> = Arc::new(InMemoryRoleRepo::new_shared_with(&users));
     let members: Arc<dyn MemberRepo> = Arc::new(InMemoryMemberRepo::new_shared_with(&users));
     let users: Arc<dyn UserRepo> = Arc::new(users);
-    let tokens: Arc<Hs256Tokens> = Arc::new(Hs256Tokens::new("secret"));
+    let tokens: Arc<Hs256Tokens> = Arc::new(Hs256Tokens::try_new("secret").unwrap());
     let service: DynAuthService = AuthService::builder(users, sessions, roles, members)
         .signer(Arc::clone(&tokens))
         .verifier(tokens)
@@ -144,6 +160,7 @@ async fn injected_clock_drives_session_expiry() {
         InMemoryMemberRepo::new(),
     )
     .hs256_secret("secret")
+    .unwrap()
     .hasher(FakeHasher)
     .signup_roles(NO_SIGNUP_ROLES)
     .clock(Arc::clone(&clock))
@@ -186,7 +203,7 @@ async fn service_accepts_boxed_trait_objects_for_every_port() {
     let roles: Box<dyn RoleRepo> = Box::new(InMemoryRoleRepo::new_shared_with(&users));
     let members: Box<dyn MemberRepo> = Box::new(InMemoryMemberRepo::new_shared_with(&users));
     let users: Box<dyn UserRepo> = Box::new(users);
-    let tokens = Hs256Tokens::new("secret");
+    let tokens = Hs256Tokens::try_new("secret").unwrap();
     let signer: Box<dyn TokenSigner> = Box::new(tokens.clone());
     let verifier: Box<dyn TokenVerifier> = Box::new(tokens);
     let hasher: Box<dyn PasswordHasher> = Box::new(FakeHasher);
@@ -470,6 +487,7 @@ async fn reused_refresh_token_cannot_rotate_twice() {
     let members = InMemoryMemberRepo::new_shared_with(&users);
     let service = AuthService::builder(users, Arc::clone(&sessions), roles, members)
         .hs256_secret("secret")
+        .unwrap()
         .hasher(FakeHasher)
         .signup_roles(NO_SIGNUP_ROLES)
         .build();
@@ -536,6 +554,7 @@ fn new_env_with(
         Arc::clone(&members),
     )
     .hs256_secret("secret")
+    .unwrap()
     .hasher(FakeHasher);
     Env {
         service: configure(builder).build(),
@@ -1193,7 +1212,7 @@ async fn token_claims_carry_tenant_slug_and_name() {
     }
 
     let recording = Arc::new(Recording {
-        tokens: Hs256Tokens::new("secret"),
+        tokens: Hs256Tokens::try_new("secret").unwrap(),
         seen: Mutex::new(Vec::new()),
     });
     let env = new_env_with(|builder| builder.signer(Arc::clone(&recording)));

@@ -2,7 +2,7 @@
 # 被 app 当 lib 依赖(app 在自己的 features/auth 建 HTTP 边界);也能独立做 repo 一致性测试。迁移表见 migrations/。
 [package]
 name = "idm"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2024"
 # MSRV:由依赖决定 —— sqlx 0.9 / sea-query-sqlx 0.9 声明的 rust-version 就是 1.94,再低 cargo 直接拒绝解析。
 # CI 的 msrv job 读这一行,用 `cargo +<它> check --lib --all-features --locked` 守(注释别写在这一行行尾)。
@@ -45,7 +45,14 @@ time = { version = "0.3", features = ["serde"] }
 base64 = "0.23"
 
 argon2 = "0.6"
-jsonwebtoken = "9"
+# 10 起必须用 feature 选加密后端:用 aws-lc-rs,和 baserust 同一个。下游自己也依赖 jsonwebtoken 的要选同一个 ——
+# 同一份 jsonwebtoken 的 feature 会合并,`aws_lc_rs` 和 `rust_crypto` 同时打开时没有默认后端,签发 / 验签会 panic
+# (除非下游自己 `CryptoProvider::install_default`)。`rust_crypto` 还会带进有未修复公告的 `rsa`。
+# 关掉默认的 `use_pem`:本库只用 HS256 对称密钥,不读 PEM。
+jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }
+# 本库不直接用它,只为打开 `prebuilt-nasm`:aws-lc 在 Windows x86-64 上的汇编要 NASM,机器上没装时改用上游随包
+# 发布的预编译目标文件(装了 NASM 就仍用 NASM;其它平台不受影响;rustls 也是这么开的)。版本下限跟 jsonwebtoken 的一致。
+aws-lc-rs = { version = "1.15", default-features = false, features = ["prebuilt-nasm"] }
 sha2 = "0.11"
 # 只用操作系统的随机数源(refresh token):关掉默认 feature,不要线程内的伪随机数发生器。
 rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
