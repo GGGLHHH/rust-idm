@@ -63,7 +63,7 @@
   升依赖抬高了下限,就同步改 `rust-version`。
 - 供应链:`just deny`(= `cargo deny check`,配置在 `deny.toml`:有漏洞公告即失败、许可证白名单、只放行 crates.io)。
   不在第 2 条「每个改动都过」的那组里 —— 依赖变了(动了 `Cargo.toml` / `Cargo.lock`)才需要在本机跑;CI 的 cargo-deny job
-  每次都跑,`.github/dependabot.yml` 每周提依赖升级。
+  每次都跑,`.github/dependabot.yml` 每月提依赖升级。
 
 **要人守的**(评审时看):
 
