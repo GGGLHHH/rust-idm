@@ -12,7 +12,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::list_page::{ListPage, ListResult};
-use super::schema::Tenants;
+use super::pg_schema::Tenants;
+use super::pg_support::TenantRow;
 use super::tenant_repo::{NewTenant, TenantRepo};
 use super::{event_payload, pg_support};
 use crate::idm_error::IdmError;
@@ -20,7 +21,7 @@ use crate::tenant::{Tenant, TenantStatus};
 
 const SLUG_TAKEN: &str = "Tenant slug already taken";
 
-/// 租户读回的列(与 `Tenant` 的 FromRow 字段一一对应)。
+/// 租户读回的列(与 [`TenantRow`] 的字段一一对应)。
 fn tenant_columns() -> [Tenants; 7] {
     [
         Tenants::Id,
@@ -63,11 +64,12 @@ impl PgTenantRepo {
             .and_where(Expr::col(Tenants::DeletedAt).is_null())
             .returning(Query::returning().columns(tenant_columns()))
             .build_sqlx(PostgresQueryBuilder);
-        let tenant: Tenant = sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let row: TenantRow = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&mut *tx)
             .await
             .map_err(pg_support::internal)?
             .ok_or(IdmError::NotFound)?;
+        let tenant = Tenant::try_from(row)?;
         pg_support::emit_outbox(
             &mut tx,
             "tenant.updated",
@@ -87,11 +89,12 @@ impl PgTenantRepo {
             .and_where(condition)
             .and_where(Expr::col(Tenants::DeletedAt).is_null())
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let row: TenantRow = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&self.pool)
             .await
             .map_err(pg_support::internal)?
-            .ok_or(IdmError::NotFound)
+            .ok_or(IdmError::NotFound)?;
+        Tenant::try_from(row)
     }
 }
 
@@ -119,10 +122,11 @@ impl TenantRepo for PgTenantRepo {
             ])
             .returning(Query::returning().columns(tenant_columns()))
             .build_sqlx(PostgresQueryBuilder);
-        let created: Tenant = sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let row: TenantRow = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_one(&mut *tx)
             .await
             .map_err(|e| pg_support::map_unique(e, SLUG_TAKEN))?;
+        let created = Tenant::try_from(row)?;
         pg_support::emit_outbox(
             &mut tx,
             "tenant.created",
@@ -163,10 +167,11 @@ impl TenantRepo for PgTenantRepo {
             .on_conflict(OnConflict::column(Tenants::Id).do_nothing().to_owned())
             .returning(Query::returning().columns(tenant_columns()))
             .build_sqlx(PostgresQueryBuilder);
-        let inserted: Option<Tenant> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let inserted: Option<TenantRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| pg_support::map_unique(e, SLUG_TAKEN))?;
+        let inserted = inserted.map(Tenant::try_from).transpose()?;
         let upserted = match inserted {
             Some(created) => {
                 pg_support::emit_outbox(
@@ -185,10 +190,11 @@ impl TenantRepo for PgTenantRepo {
                     .from(Tenants::Table)
                     .and_where(Expr::col(Tenants::Id).eq(id))
                     .build_sqlx(PostgresQueryBuilder);
-                sqlx::query_as_with(AssertSqlSafe(select_sql), select_values)
+                let row: TenantRow = sqlx::query_as_with(AssertSqlSafe(select_sql), select_values)
                     .fetch_one(&mut *tx)
                     .await
-                    .map_err(pg_support::internal)?
+                    .map_err(pg_support::internal)?;
+                Tenant::try_from(row)?
             }
         };
         tx.commit().await.map_err(pg_support::internal)?;
@@ -221,10 +227,11 @@ impl TenantRepo for PgTenantRepo {
             } => {
                 query.limit(limit).offset(offset);
                 let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
-                let rows: Vec<Tenant> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+                let rows: Vec<TenantRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
                     .fetch_all(&self.pool)
                     .await
                     .map_err(pg_support::internal)?;
+                let tenants: Vec<Tenant> = pg_support::convert_rows(rows)?;
                 let total = if with_total {
                     let (count_sql, count_values) = Query::select()
                         .expr(Expr::col(Tenants::Id).count())
@@ -240,7 +247,7 @@ impl TenantRepo for PgTenantRepo {
                 } else {
                     None
                 };
-                Ok(ListResult::new(rows, total, None))
+                Ok(ListResult::new(tenants, total, None))
             }
             ListPage::Cursor { after, limit } => {
                 if let Some(after) = after {
@@ -248,11 +255,12 @@ impl TenantRepo for PgTenantRepo {
                 }
                 query.limit(limit + 1);
                 let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
-                let rows: Vec<Tenant> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+                let rows: Vec<TenantRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
                     .fetch_all(&self.pool)
                     .await
                     .map_err(pg_support::internal)?;
-                Ok(ListResult::from_cursor_rows(rows, limit, |tenant| {
+                let tenants: Vec<Tenant> = pg_support::convert_rows(rows)?;
+                Ok(ListResult::from_cursor_rows(tenants, limit, |tenant| {
                     tenant.id
                 }))
             }

@@ -8,11 +8,29 @@ use sqlx::{AssertSqlSafe, PgPool};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::pg_schema::Sessions;
 use super::pg_support;
-use super::schema::Sessions;
 use super::session_repo::{Session, SessionRepo};
 use crate::idm_error::IdmError;
 use crate::tenant::MemberKey;
+
+/// `sessions` 表的读回行(`find_active` 用),转 [`Session`]。
+#[derive(sqlx::FromRow)]
+struct SessionRow {
+    id: Uuid,
+    user_id: Uuid,
+    tenant_id: Option<Uuid>,
+}
+
+impl From<SessionRow> for Session {
+    fn from(row: SessionRow) -> Self {
+        Session {
+            id: row.id,
+            user_id: row.user_id,
+            tenant_id: row.tenant_id,
+        }
+    }
+}
 
 /// 会话仓储的 Postgres 实现。连接池的 role 须以 idm schema 为 search_path。
 #[derive(Clone, Debug)]
@@ -85,10 +103,11 @@ impl SessionRepo for PgSessionRepo {
             .and_where(Expr::col(Sessions::RevokedAt).is_null())
             .and_where(Expr::col(Sessions::ExpiresAt).gt(now))
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let row: Option<SessionRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&self.pool)
             .await
-            .map_err(|e| IdmError::Internal(e.into()))
+            .map_err(|e| IdmError::Internal(e.into()))?;
+        Ok(row.map(Session::from))
     }
 
     #[tracing::instrument(name = "pg.sessions.revoke", skip_all)]

@@ -8,11 +8,33 @@ use serde_json::json;
 use sqlx::{AssertSqlSafe, PgPool};
 use uuid::Uuid;
 
+use super::pg_schema::{Roles, UserRoles};
 use super::pg_support;
 use super::role_repo::{NewRole, Role, RoleGrant, RoleRepo};
-use super::schema::{Roles, UserRoles};
 use crate::idm_error::IdmError;
 use crate::tenant::RoleScope;
+
+/// `roles` 表的读回行(`list` 用)。`scope` 取 String,转 [`Role`] 时解析成枚举。
+#[derive(sqlx::FromRow)]
+struct RoleRow {
+    id: Uuid,
+    name: String,
+    display_name: String,
+    scope: String,
+}
+
+impl TryFrom<RoleRow> for Role {
+    type Error = IdmError;
+
+    fn try_from(row: RoleRow) -> Result<Self, Self::Error> {
+        Ok(Role {
+            id: row.id,
+            name: row.name,
+            display_name: row.display_name,
+            scope: pg_support::parse_closed_set("scope", row.scope)?,
+        })
+    }
+}
 
 /// 角色仓储的 Postgres 实现。连接池的 role 须以 idm schema 为 search_path。
 #[derive(Clone, Debug)]
@@ -141,10 +163,11 @@ impl RoleRepo for PgRoleRepo {
             .and_where(Expr::col(Roles::DeletedAt).is_null())
             .order_by(Roles::Name, Order::Asc)
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let rows: Vec<RoleRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| IdmError::Internal(e.into()))
+            .map_err(|e| IdmError::Internal(e.into()))?;
+        pg_support::convert_rows(rows)
     }
 
     #[tracing::instrument(name = "pg.roles.set_roles", skip_all)]

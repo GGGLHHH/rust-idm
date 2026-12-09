@@ -48,7 +48,7 @@ pub struct RoleGrant {
 }
 
 /// 角色目录项(`RoleRepo::list` 返回)。
-#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Role {
     /// 角色 id。
@@ -58,7 +58,6 @@ pub struct Role {
     /// 展示名称。
     pub display_name: String,
     /// 平台角色还是租户角色。
-    #[sqlx(try_from = "String")]
     pub scope: RoleScope,
 }
 

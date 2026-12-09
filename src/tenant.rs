@@ -189,7 +189,7 @@ impl TryFrom<String> for RoleScope {
 }
 
 /// 租户。`slug` 全局唯一且**删除后也不复用**;软删用 `deleted_at`。
-#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Tenant {
     /// 租户 id(uuid v7;默认租户是 [`DEFAULT_TENANT_ID`])。
@@ -199,7 +199,6 @@ pub struct Tenant {
     /// 展示名称。
     pub name: String,
     /// 启用 / 停用。
-    #[sqlx(try_from = "String")]
     pub status: TenantStatus,
     /// 创建时刻。
     pub created_at: OffsetDateTime,

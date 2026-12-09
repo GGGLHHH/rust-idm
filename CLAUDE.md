@@ -17,7 +17,7 @@
    `idm_tenant_contract` 模块(`both_backends!` 生成两个入口)是唯一真相源,内存 / PG 各跑一遍。
    只断言顺序、相对关系、可见性、错误类型,**不断言绝对时间戳**(PG `now()` ≠ 内存时钟)。
    端口 trait 在 `src/repo/<端口>_repo.rs`,内存实现在 `src/repo/in_memory_<端口>_repo.rs`,PG 实现在 `src/repo/pg_<端口>_repo.rs`
-   (一个仓储一个文件;几个实现共用的件在 `in_memory_support.rs` / `pg_support.rs`,表 / 列名在 `schema.rs`)。
+   (一个仓储一个文件;几个实现共用的件在 `in_memory_support.rs` / `pg_support.rs`,表 / 列名在 `pg_schema.rs`)。
 4. **每个 PG 仓储方法加 `#[tracing::instrument(name = "pg.<表>.<方法>", skip_all)]`**:baserust 后台「系统监控」的
    数据库耗时就是按这个 span 统计的,不加就看不到。`skip_all`:参数里有用户数据,别进日志字段。
    每秒一轮的轮询(如 outbox 的 `poll_unpublished`)不加,否则空轮询刷屏。
@@ -57,6 +57,8 @@
   (取值在 `justfile` 的 `google_fmt`,CI 里同一串;装法 `rustup toolchain install nightly --profile minimal --component rustfmt`);
 - lint:`Cargo.toml` 的 `[lints]`(`unsafe_code = "forbid"`、`missing_docs`、`absolute_paths`、`must_use_candidate`、
   `missing_panics_doc`、`redundant_clone`、`exhaustive_enums` / `exhaustive_structs` 等)+ `clippy.toml` 的阈值(路径最多两段、测试里允许 unwrap / expect);
+- 分层:`tests/architecture.rs`(随 `just test` 跑)守 —— 领域类型、端口、服务、内存实现不碰 sqlx / sea-query;
+  行结构体(`*Row`,derive `sqlx::FromRow`,转领域类型时解析闭集列)和表标识(`repo/pg_schema.rs`)放 `repo/pg_*.rs`。
 - `lib.rs` 的 `#![warn(clippy::unwrap_used)]`:产品代码不许 `unwrap`,必须 panic 的用 `expect("不变量")` 并写 `# Panics`。
 - MSRV:`Cargo.toml` 的 `rust-version`(现为 1.94,由 sqlx 0.9 声明的 `rust-version` 决定)由 CI 的 MSRV job 守:
   `cargo +<rust-version> check --lib --all-features --locked`。它和 `rust-toolchain.toml`(开发 / CI 用的版本)是两回事;
@@ -104,7 +106,7 @@
 - **直接导入的函数**:`tokio::time::sleep`(测试)——「Qualify calls to top-level functions with a module name」例外
   *"When the module name itself is prone to collisions"*(`time` 和 time crate 撞名)。
 - **按用途命名的叶子模块**:`input.rs`(四个输入结构体)、`tenant.rs`(租户领域类型)、`token.rs`(claim + 签验端口)、
-  `repo/in_memory_support.rs` / `repo/pg_support.rs`(内存 / PG 仓储共用的件)、`repo/schema.rs`(表 / 列标识)、`repo/event_payload.rs`(事件载荷函数)——
+  `repo/in_memory_support.rs` / `repo/pg_support.rs`(内存 / PG 仓储共用的件)、`repo/pg_schema.rs`(表 / 列标识)、`repo/event_payload.rs`(事件载荷函数)——
   「Name source files and leaf modules after the primary user-defined item」原文 *"Leaf modules that are not primarily about any particular
   abstraction can be named as desired."*
 - **保留的缩写**(「Avoid abbreviations」例外 *"Common abbreviations found in Wikipedia"* / *"unlikely to be confusing to people outside of your project"*):

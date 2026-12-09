@@ -10,7 +10,7 @@ use crate::idm_error::IdmError;
 use crate::tenant::MemberKey;
 
 /// 会话内部实体。`id` 同时作 JWT 的 `jti`。
-#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct Session {
     /// 会话 id(uuid v7)= access token 的 `jti`。

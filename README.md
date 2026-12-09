@@ -23,7 +23,7 @@
 
 ```toml
 [dependencies]
-idm = { git = "https://github.com/GGGLHHH/rust-idm", tag = "v0.8.0" }
+idm = { git = "https://github.com/GGGLHHH/rust-idm", tag = "v0.9.0" }
 ```
 
 > 发过版的按 tag 钉。要用 master 上还没发版的提交,按提交钉住:
@@ -100,6 +100,17 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 已发出的 access token 在过期前仍有效(成员被移出 / 租户停用的最长生效延迟 = access TTL);refresh 立即失败。
 
 ## 版本变更
+
+### 0.9.0(领域类型不再实现 `sqlx::FromRow`;相对 0.8.x **破坏性**)
+
+不兼容的只有一处:`User`、`UserListRow`、`Role`、`Session`、`Tenant`、`OutboxRecord` 不再 derive `sqlx::FromRow`。
+领域类型、端口、服务、内存实现从此不认识数据库:PG 仓储改用 `repo/pg_*.rs` 里私有的行结构体读出再转换,
+分层由新加的 `tests/architecture.rs` 守(随 `just test` 跑)。
+
+- 只经仓储端口拿这些类型的消费方(如 baserust)不用改代码。
+- 自己写 SQL、直接 `query_as` 成这些类型的,改成读进自己的行结构体,再用各类型的构造函数建出来。
+- 公开方法签名、行为、迁移都没变;库里出现闭集外的 `status` / `scope` 值时,错误仍是 `IdmError::Internal`
+  (source 链和以前一样是 `sqlx::Error::ColumnDecode`)。
 
 ### 0.8.0(jsonwebtoken 12、HS256 密钥为空时装配报错;相对 0.7.x **破坏性**)
 

@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::list_page::{ListPage, ListResult, SortDirection};
-use super::schema::{Roles, TenantMembers, UserPassword, UserRoles, Users};
+use super::pg_schema::{Roles, TenantMembers, UserPassword, UserRoles, Users};
 use super::user_repo::{
     NewUser, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
 };
@@ -23,6 +23,42 @@ use crate::tenant::MemberKey;
 
 /// 用户名 / 邮箱撞存活唯一索引时的冲突消息(与内存实现同文)。
 const USER_TAKEN: &str = "Username or email already taken";
+
+/// `users` 表的读回行(id / username / email / email_verified / created_at),转 [`User`]。
+#[derive(sqlx::FromRow)]
+struct UserRow {
+    id: Uuid,
+    username: String,
+    email: Option<String>,
+    email_verified: bool,
+    created_at: OffsetDateTime,
+}
+
+impl From<UserRow> for User {
+    fn from(row: UserRow) -> Self {
+        User {
+            id: row.id,
+            username: row.username,
+            email: row.email,
+            email_verified: row.email_verified,
+            created_at: row.created_at,
+        }
+    }
+}
+
+/// admin 列表的读回行:用户列 + `roles`(平台角色名 `text[]`),转 [`UserListRow`]。
+#[derive(sqlx::FromRow)]
+struct UserWithRolesRow {
+    #[sqlx(flatten)]
+    user: UserRow,
+    roles: Vec<String>,
+}
+
+impl From<UserWithRolesRow> for UserListRow {
+    fn from(row: UserWithRolesRow) -> Self {
+        UserListRow::new(User::from(row.user), row.roles)
+    }
+}
 
 /// EXISTS/NOT EXISTS 子查询:该 user 拥有名在 `names` 里的存活**平台**角色。相关子查询(引用外层 `users.id`)。
 fn user_has_role_subquery(names: &[String]) -> SelectStatement {
@@ -106,7 +142,7 @@ async fn insert_user_with_password(
             Users::CreatedAt,
         ]))
         .build_sqlx(PostgresQueryBuilder);
-    let user: User = sqlx::query_as_with(AssertSqlSafe(users_sql), users_values)
+    let row: UserRow = sqlx::query_as_with(AssertSqlSafe(users_sql), users_values)
         .fetch_one(&mut **tx)
         .await
         .map_err(|e| pg_support::map_unique(e, USER_TAKEN))?;
@@ -120,7 +156,7 @@ async fn insert_user_with_password(
         .execute(&mut **tx)
         .await
         .map_err(|e| IdmError::Internal(e.into()))?;
-    Ok(user)
+    Ok(User::from(row))
 }
 
 /// 用户仓储的 Postgres 实现。连接池的 role 须以 idm schema 为 search_path。
@@ -229,11 +265,12 @@ impl UserRepo for PgUserRepo {
             .and_where(Expr::col(Users::Id).eq(id))
             .and_where(Expr::col(Users::DeletedAt).is_null())
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let row: UserRow = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&self.pool)
             .await
             .map_err(|e| IdmError::Internal(e.into()))?
-            .ok_or(IdmError::NotFound)
+            .ok_or(IdmError::NotFound)?;
+        Ok(User::from(row))
     }
 
     #[tracing::instrument(name = "pg.users.find_by_ids", skip_all)]
@@ -253,10 +290,12 @@ impl UserRepo for PgUserRepo {
             .and_where(Expr::col(Users::Id).is_in(ids.iter().copied()))
             .and_where(Expr::col(Users::DeletedAt).is_null())
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let rows: Vec<UserRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| IdmError::Internal(e.into()))
+            .map_err(|e| IdmError::Internal(e.into()))?;
+        let users: Vec<User> = rows.into_iter().map(User::from).collect();
+        Ok(users)
     }
 
     #[tracing::instrument(name = "pg.users.update", skip_all)]
@@ -291,11 +330,12 @@ impl UserRepo for PgUserRepo {
                 Users::CreatedAt,
             ]))
             .build_sqlx(PostgresQueryBuilder);
-        let user: User = sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let row: UserRow = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&mut *tx)
             .await
             .map_err(|e| pg_support::map_unique(e, USER_TAKEN))?
             .ok_or(IdmError::NotFound)?;
+        let user = User::from(row);
 
         pg_support::emit_outbox(
             &mut tx,
@@ -568,10 +608,11 @@ impl UserRepo for PgUserRepo {
         }
 
         let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
-        let rows: Vec<UserListRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let rows: Vec<UserWithRolesRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| IdmError::Internal(e.into()))?;
+        let rows: Vec<UserListRow> = rows.into_iter().map(UserListRow::from).collect();
 
         match page {
             ListPage::Offset { with_total, .. } => {

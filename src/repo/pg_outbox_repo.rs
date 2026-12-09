@@ -12,8 +12,30 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::outbox_repo::{OutboxRecord, OutboxRepo};
-use super::schema::Outbox;
+use super::pg_schema::Outbox;
 use crate::idm_error::IdmError;
+
+/// `outbox` 表的读回行(`poll_unpublished` 用),转 [`OutboxRecord`]。
+#[derive(sqlx::FromRow)]
+struct OutboxRow {
+    id: i64,
+    event_type: String,
+    aggregate_id: Uuid,
+    payload: Value,
+    created_at: OffsetDateTime,
+}
+
+impl From<OutboxRow> for OutboxRecord {
+    fn from(row: OutboxRow) -> Self {
+        OutboxRecord {
+            id: row.id,
+            event_type: row.event_type,
+            aggregate_id: row.aggregate_id,
+            payload: row.payload,
+            created_at: row.created_at,
+        }
+    }
+}
 
 /// 发件箱仓储的 Postgres 实现。连接池的 role 须以 idm schema 为 search_path。
 #[derive(Clone, Debug)]
@@ -46,10 +68,12 @@ impl OutboxRepo for PgOutboxRepo {
             .order_by(Outbox::Id, Order::Asc)
             .limit(cmp::max(limit, 0) as u64)
             .build_sqlx(PostgresQueryBuilder);
-        sqlx::query_as_with(AssertSqlSafe(sql), values)
+        let rows: Vec<OutboxRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_all(&self.pool)
             .await
-            .map_err(|e| IdmError::Internal(e.into()))
+            .map_err(|e| IdmError::Internal(e.into()))?;
+        let records: Vec<OutboxRecord> = rows.into_iter().map(OutboxRecord::from).collect();
+        Ok(records)
     }
 
     #[tracing::instrument(name = "pg.outbox.mark_published", skip_all)]

@@ -35,9 +35,8 @@ impl fmt::Debug for NewUser<'_> {
     }
 }
 
-/// 用户内部实体。`FromRow` 供 PG 查映射;读模型 `UserView` 由 service 转,审计字段不进 `UserView`
-/// (对外 DTO 归 app)。
-#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+/// 用户内部实体。读模型 `UserView` 由 service 转,审计字段不进 `UserView`(对外 DTO 归 app)。
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct User {
     /// 账号 id(uuid v7)。
@@ -98,7 +97,7 @@ impl fmt::Debug for UserWithHash {
 
 /// admin 用户列表读模型。比 `User` 多 `roles`(平台角色名),不含审计写字段。
 /// `roles` 映射 PG `text[]`(相关子查询聚合、按名排序);内存实现同样按名排序以保 parity。
-#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct UserListRow {
     /// 账号 id。

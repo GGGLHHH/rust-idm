@@ -2,7 +2,7 @@
 # 被 app 当 lib 依赖(app 在自己的 features/auth 建 HTTP 边界);也能独立做 repo 一致性测试。迁移表见 migrations/。
 [package]
 name = "idm"
-version = "0.8.0"
+version = "0.9.0"
 edition = "2024"
 # MSRV:由依赖决定 —— sqlx 0.9 / sea-query-sqlx 0.9 声明的 rust-version 就是 1.94,再低 cargo 直接拒绝解析。
 # CI 的 msrv job 读这一行,用 `cargo +<它> check --lib --all-features --locked` 守(注释别写在这一行行尾)。
@@ -26,12 +26,12 @@ anyhow = "1"
 # PG 仓储方法的 `pg.*` span:baserust 后台「系统监控」按它统计数据库耗时。
 tracing = "0.1"
 
-# 关掉默认 feature(any / macros / migrate / json),只开库代码用到的:derive = 仓储行和领域类型的
+# 关掉默认 feature(any / macros / migrate / json),只开库代码用到的:derive = PG 仓储私有行结构体(`repo/pg_*.rs`)的
 # `#[derive(sqlx::FromRow)]`,json = outbox.payload(jsonb 列解码成 serde_json::Value)。
 # sqlx::migrate!、#[sqlx::test] 只有测试用(见 [dev-dependencies]);迁移由消费方自己跑。
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "derive", "time", "json"] }
 # 关掉默认 feature(derive / audit / itoa / backend-mysql / backend-postgres / backend-sqlite),只开库代码用到的:
-# derive = repo/schema.rs 的 `#[derive(Iden)]`;backend-postgres = PG 仓储的 `PostgresQueryBuilder`。
+# derive = repo/pg_schema.rs 的 `#[derive(Iden)]`;backend-postgres = PG 仓储的 `PostgresQueryBuilder`。
 sea-query = { version = "1.0", default-features = false, features = ["derive", "backend-postgres"] }
 # with-json:outbox.payload 是 jsonb 列(serde_json::Value)。
 # 运行时 / TLS 不在这里再开一遍:sea-query-sqlx 的 runtime-tokio / tls-rustls 只是原样转发给 sqlx,

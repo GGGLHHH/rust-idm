@@ -10,7 +10,7 @@ use uuid::Uuid;
 use crate::idm_error::IdmError;
 
 /// 发件箱记录(`OutboxRepo::poll_unpublished` 返回)。不含 `published_at`——返回的行按定义都未发布。
-#[derive(Clone, Debug, PartialEq, sqlx::FromRow)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct OutboxRecord {
     /// 自增 id(FIFO 顺序)。

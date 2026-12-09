@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use super::list_page::{ListPage, ListResult};
 use super::member_repo::MemberRepo;
+use super::pg_schema::{MemberRoles, TenantMembers};
 use super::pg_support::MembershipRow;
-use super::schema::{MemberRoles, TenantMembers};
 use super::{event_payload, pg_support};
 use crate::idm_error::IdmError;
 use crate::tenant::{MemberKey, MemberStatus, Membership};
@@ -268,8 +268,8 @@ impl MemberRepo for PgMemberRepo {
                 } else {
                     None
                 };
-                let rows: Vec<Membership> = rows.into_iter().map(Membership::from).collect();
-                Ok(ListResult::new(rows, total, None))
+                let memberships: Vec<Membership> = pg_support::convert_rows(rows)?;
+                Ok(ListResult::new(memberships, total, None))
             }
             ListPage::Cursor { after, limit } => {
                 // after 为空时用 nil UUID 作下界(user_id 不会是 nil)
@@ -286,10 +286,12 @@ impl MemberRepo for PgMemberRepo {
                     .fetch_all(&self.pool)
                     .await
                     .map_err(pg_support::internal)?;
-                let rows: Vec<Membership> = rows.into_iter().map(Membership::from).collect();
-                Ok(ListResult::from_cursor_rows(rows, limit, |membership| {
-                    membership.user_id
-                }))
+                let memberships: Vec<Membership> = pg_support::convert_rows(rows)?;
+                Ok(ListResult::from_cursor_rows(
+                    memberships,
+                    limit,
+                    |membership| membership.user_id,
+                ))
             }
         }
     }
@@ -307,7 +309,7 @@ impl MemberRepo for PgMemberRepo {
             .fetch_all(&self.pool)
             .await
             .map_err(pg_support::internal)?;
-        Ok(rows.into_iter().map(Membership::from).collect())
+        pg_support::convert_rows(rows)
     }
 
     #[tracing::instrument(name = "pg.tenant_members.touch_last_used", skip_all)]

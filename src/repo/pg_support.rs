@@ -1,7 +1,9 @@
-//! PG 仓储共用的件:库错误映射、事务内写 outbox、角色名解析、成员关系的读回 / 角色插入。
+//! PG 仓储共用的件:库错误映射、闭集列解析、事务内写 outbox、角色名解析、租户 / 成员关系的读回行与角色插入。
 //!
 //! PG 实现一律 sea-query 构建 + sqlx 执行(idm role 连接,search_path=idm)。
 //! 每个写方法自己开事务(一个原子单元 = 一个 trait 方法),领域写和 outbox 事件同事务提交。
+//! 查询结果先读成本模块 / 各 `pg_*_repo.rs` 里私有的行结构体(`*Row`,derive `sqlx::FromRow`),再转成领域类型 ——
+//! 领域类型本身不认识 sqlx(分层由 `tests/architecture.rs` 守)。
 
 use sea_query::{Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query};
 use sea_query_sqlx::SqlxBinder;
@@ -10,9 +12,9 @@ use sqlx::{AssertSqlSafe, PgExecutor, Postgres, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::schema::{MemberRoles, Outbox, Roles};
+use super::pg_schema::{MemberRoles, Outbox, Roles};
 use crate::idm_error::IdmError;
-use crate::tenant::{MemberKey, MemberStatus, Membership, Tenant};
+use crate::tenant::{MemberKey, Membership, Tenant, UnknownValue};
 
 /// 库错误 → `Internal`(原始错误进 source chain,由消费方落日志)。
 pub(super) fn internal(error: sqlx::Error) -> IdmError {
@@ -38,6 +40,30 @@ pub(super) fn map_fk_not_found(error: sqlx::Error) -> IdmError {
         return IdmError::NotFound;
     }
     IdmError::Internal(error.into())
+}
+
+/// 闭集文本列(`status` / `scope` 等)解析成枚举,行结构体转领域类型时用。库里出现闭集外的取值
+/// (CHECK 约束兜着,理论上走不到)时,错误和在行结构体字段上写 `#[sqlx(try_from = "String")]` 解码失败时
+/// 一样:`sqlx::Error::ColumnDecode`(`index` = 列名,source = [`UnknownValue`]),再经 [`internal`] 成
+/// `IdmError::Internal`。
+pub(super) fn parse_closed_set<T>(column: &str, text: String) -> Result<T, IdmError>
+where
+    T: TryFrom<String, Error = UnknownValue>,
+{
+    T::try_from(text).map_err(|error| {
+        internal(sqlx::Error::ColumnDecode {
+            index: column.to_owned(),
+            source: Box::new(error),
+        })
+    })
+}
+
+/// 一批行结构体转成领域类型。任一行转换失败 → 整批失败(同 sqlx 解码时一行失败、整个查询失败)。
+pub(super) fn convert_rows<Row, Entity>(rows: Vec<Row>) -> Result<Vec<Entity>, IdmError>
+where
+    Entity: TryFrom<Row, Error = IdmError>,
+{
+    rows.into_iter().map(Entity::try_from).collect()
 }
 
 /// 内部 emit 助手,由各 repo 写方法在其**已有事务**上调用:在给定 `&mut Transaction` 上插一行
@@ -107,26 +133,57 @@ where t.deleted_at is null"#
 // `macro_rules!` 按文本顺序可见、跨不了模块;重新导出成路径才能让 `pg_member_repo` 写 `pg_support::membership_select!()`。
 pub(super) use membership_select;
 
+/// `tenants` 表的读回行(列见 `pg_tenant_repo` 的 `tenant_columns`;成员关系读回里 flatten 进 [`MembershipRow`])。
+/// `status` 取 String,转 [`Tenant`] 时解析成枚举。
+#[derive(sqlx::FromRow)]
+pub(super) struct TenantRow {
+    id: Uuid,
+    slug: String,
+    name: String,
+    status: String,
+    created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
+    deleted_at: Option<OffsetDateTime>,
+}
+
+impl TryFrom<TenantRow> for Tenant {
+    type Error = IdmError;
+
+    fn try_from(row: TenantRow) -> Result<Self, Self::Error> {
+        Ok(Tenant {
+            id: row.id,
+            slug: row.slug,
+            name: row.name,
+            status: parse_closed_set("status", row.status)?,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            deleted_at: row.deleted_at,
+        })
+    }
+}
+
+/// 成员关系的读回行(`membership_select!` 的列)。`member_status` 取 String,转 [`Membership`] 时解析成枚举。
 #[derive(sqlx::FromRow)]
 pub(super) struct MembershipRow {
     #[sqlx(flatten)]
-    tenant: Tenant,
+    tenant: TenantRow,
     user_id: Uuid,
-    #[sqlx(try_from = "String")]
-    member_status: MemberStatus,
+    member_status: String,
     last_used_at: Option<OffsetDateTime>,
     roles: Vec<String>,
 }
 
-impl From<MembershipRow> for Membership {
-    fn from(row: MembershipRow) -> Self {
-        Membership {
-            tenant: row.tenant,
+impl TryFrom<MembershipRow> for Membership {
+    type Error = IdmError;
+
+    fn try_from(row: MembershipRow) -> Result<Self, Self::Error> {
+        Ok(Membership {
+            tenant: Tenant::try_from(row.tenant)?,
             user_id: row.user_id,
-            status: row.member_status,
+            status: parse_closed_set("member_status", row.member_status)?,
             roles: row.roles,
             last_used_at: row.last_used_at,
-        }
+        })
     }
 }
 
@@ -145,7 +202,7 @@ pub(super) async fn fetch_membership<'executor, E: PgExecutor<'executor>>(
         .fetch_optional(executor)
         .await
         .map_err(internal)?;
-    Ok(row.map(Membership::from))
+    row.map(Membership::try_from).transpose()
 }
 
 /// 往 member_roles 批量插(去重靠主键冲突跳过)。role_id 不存在 → FK → `NotFound`。
