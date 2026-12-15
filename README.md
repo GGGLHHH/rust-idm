@@ -7,15 +7,15 @@
 
 ## 里面有什么
 
-- **领域**:`AuthService`(注册 / 登录 / 会话轮换 / 切换租户 / 改密码)+ 仓储端口 `UserRepo` / `SessionRepo` / `RoleRepo` /
+- **领域**:`AuthService`(注册 / 登录 / 手机号登录 / 会话轮换 / 切换租户 / 改密码)+ 仓储端口 `UserRepo` / `SessionRepo` / `RoleRepo` /
   `TenantRepo` / `MemberRepo`
   (内存和 Postgres 两种实现)+ 发件箱 `OutboxRepo`(transactional outbox,写事务里顺带记事件)+ JWT
   (HS256 访问令牌 + 轮换的不透明刷新令牌)+ `PasswordHasher` 端口后面的 Argon2 密码哈希。
 - **令牌和时钟端口**:`TokenSigner` / `TokenVerifier`(默认 `Hs256Tokens`;拆开是为了独立的 idm 进程只签发、
   app 只验签)+ `Clock` / `SystemClock`(注入固定时钟,确定性地测过期和轮换)。
-- **领域类型和错误**:`AuthOutcome` / `UserView` / `AuthUser` / `Tenant` / `Membership`(纯数据),`IdmError` 六种:
+- **领域类型和错误**:`AuthOutcome` / `UserView` / `AuthUser` / `Tenant` / `Membership`(纯数据),`IdmError` 七种:
   `NotFound` / `Unauthorized` / `InvalidCredentials`(带失败原因,只给审计用,对外仍统一 401)/ `Forbidden`
-  (已认证但不是目标租户的有效成员)/ `Conflict` / `Internal`。
+  (已认证但不是目标租户的有效成员)/ `Conflict` / `InvalidInput`(如手机号不是 E.164)/ `Internal`。
   HTTP 状态码、错误码和响应格式由消费方经 `From<IdmError> for AppError` 决定。
 - **迁移**:在 `migrations/`,拷进应用的 `migrations/idm` 跑。
 
@@ -23,7 +23,7 @@
 
 ```toml
 [dependencies]
-idm = { git = "https://github.com/GGGLHHH/rust-idm", tag = "v0.9.0" }
+idm = { git = "https://github.com/GGGLHHH/rust-idm", tag = "v0.10.0" }
 ```
 
 > 发过版的按 tag 钉。要用 master 上还没发版的提交,按提交钉住:
@@ -57,9 +57,20 @@ let who = auth.authenticate_token(&access_token)?;           // -> AuthUser { id
 
 ## 服务方法
 
-`AuthService`:`register` · `login` · `login_with` · `refresh` · `switch_tenant` · `my_tenants` · `logout` · `logout_all` · `me` ·
-`update_me` · `delete_me` · `change_password` · `authenticate_token`。参数是领域的 `*Input` 结构(部分写方法另带 `by: Option<&str>` 做审计),
+`AuthService`:`register` · `login` · `login_with` · `login_with_verified_phone` · `register_with_verified_phone` · `refresh` ·
+`switch_tenant` · `my_tenants` · `logout` · `logout_all` · `me` · `update_me` · `delete_me` · `change_password` · `set_initial_password` ·
+`authenticate_token`。参数是领域的 `*Input` 结构(部分写方法另带 `by: Option<&str>` 做审计),
 返回领域数据(`AuthOutcome` / `UserView` / `AuthUser`);路由、httponly cookie、`{code, error}` 响应格式归消费方。
+
+**手机号登录(0.10.0 起)**:本库不发短信、不存验证码,**调用方必须已经验证过手机号的所有权**,再调下面的方法。
+手机号一律 E.164(`+` 加 8~15 位数字,如 `+8613800000000`;首尾空白会去掉),不合法 → `IdmError::InvalidInput`。
+
+- `login_with_verified_phone(phone)`:找到存活账号 → 同 `login` 进默认租户、发会话;找不到 → `NotFound`(消费方据此决定要不要注册)。
+- `register_with_verified_phone(phone, by)`:用户名自动生成(`u` + 10 位随机小写字母数字,撞名换一个再试),
+  没有密码;同 `register` 在一个事务里加入 `signup_tenant` + 授 `signup_roles`、发 `user.created`;手机号已被存活账号占用 → `Conflict`。
+- `set_initial_password(user_id, password)`:给还没有密码的账号设第一份密码(之后可用用户名 + 密码登录);已有密码 → `Conflict`。
+- 没有密码的账号:`login` 返回 `InvalidCredentials`;`change_password` / `delete_me` 的密码确认返回 `Unauthorized`(没有可验的密码),
+  要先 `set_initial_password`。
 
 ## 多租户与 token(0.6.0 起)
 
@@ -100,6 +111,30 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 已发出的 access token 在过期前仍有效(成员被移出 / 租户停用的最长生效延迟 = access TTL);refresh 立即失败。
 
 ## 版本变更
+
+### 0.10.0(手机号登录;相对 0.9.x **破坏性**:`UserRepo` 加了三个必须实现的方法)
+
+升级要做的:把 `migrations/0005_user_phone.*` 拷进应用的 `migrations/idm` 跑;消费方的 `From<IdmError>` 给新变体
+`IdmError::InvalidInput` 加一支(映射成 400 / 422;没加的话会落进通配分支)。只用自带 `InMemoryUserRepo` / `PgUserRepo` 的
+不用改别的代码;自己实现 `UserRepo` 的,按下表补方法。
+
+| 变更 | 说明 |
+|---|---|
+| `AuthService::login_with_verified_phone(phone)` | 新方法:已验证的手机号登录,找不到账号 → `NotFound` |
+| `AuthService::register_with_verified_phone(phone, by)` | 新方法:已验证的手机号注册(生成用户名、无密码、加入注册租户),手机号已占用 → `Conflict` |
+| `AuthService::set_initial_password(user_id, password)` | 新方法:给没有密码的账号设第一份密码,已有密码 → `Conflict` |
+| `UserRepo::find_by_phone(phone)` | 新方法(**必须实现**):按手机号查存活用户 |
+| `UserRepo::create_phone_user_with_membership(user, tenant_id, role_ids, by)` | 新方法(**必须实现**):一个事务建手机号账号(不建 `user_password` 行)+ 可选加入租户;`tenant_id: Option<Uuid>`,`None` = 只建账号 |
+| `UserRepo::set_initial_password(user_id, password_hash)` | 新方法(**必须实现**):没有密码时写入,已有 → `Conflict`,不存在 / 已软删 → `NotFound` |
+| `NewPhoneUser { username, phone }` | 新输入结构(同 `NewUser`,FRU 构造) |
+| `User` / `UserView` / `UserListRow` | 新字段 `phone: Option<String>`(三者都是 `#[non_exhaustive]`,不算破坏性);`User::new` 签名不变、`phone` 为 `None`,另有 `User::with_phone` |
+| `IdmError::InvalidInput(String)` | 新变体(枚举是 `#[non_exhaustive]`):手机号不是 E.164 |
+| 事件 | `user.created` 的 payload 多一个 `phone` 字段(没有手机号为 `null`) |
+| 迁移 `0005_user_phone` | `users` 加可空的 `phone text` + 部分唯一索引 `users_phone_alive_uidx`(`phone is not null and deleted_at is null`,软删后可复用)。down 只删列和索引 |
+
+- 没有密码的账号(手机号注册、还没设密码)在 `user_password` 里没有行:`find_by_identifier` / `password_hash` 查不到它,
+  `update_password` 对它什么都不写(内存实现也照 PG 改成这样);密码登录返回 `InvalidCredentials`。
+- 内存实现的手机号建号只在租户可加入时校验 `role_ids`(和 PG 一样只在插 `member_roles` 时撞外键)。
 
 ### 0.9.0(领域类型不再实现 `sqlx::FromRow`;相对 0.8.x **破坏性**)
 
