@@ -11,6 +11,7 @@ pub(crate) enum Users {
     Username,
     Email,
     EmailVerified,
+    Phone,
     CreatedAt,
     CreatedBy,
     UpdatedBy,

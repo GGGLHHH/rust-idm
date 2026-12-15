@@ -15,7 +15,7 @@ use uuid::Uuid;
 use super::list_page::{ListPage, ListResult, SortDirection};
 use super::pg_schema::{Roles, TenantMembers, UserPassword, UserRoles, Users};
 use super::user_repo::{
-    NewUser, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
+    NewPhoneUser, NewUser, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
 };
 use super::{event_payload, pg_support};
 use crate::idm_error::IdmError;
@@ -23,14 +23,19 @@ use crate::tenant::MemberKey;
 
 /// 用户名 / 邮箱撞存活唯一索引时的冲突消息(与内存实现同文)。
 const USER_TAKEN: &str = "Username or email already taken";
+/// 手机号建号时用户名 / 手机号撞存活唯一索引的冲突消息(与内存实现同文)。
+const PHONE_USER_TAKEN: &str = "Username or phone already taken";
+/// 设初始密码时已有密码的冲突消息(与内存实现同文)。
+const PASSWORD_ALREADY_SET: &str = "Password already set";
 
-/// `users` 表的读回行(id / username / email / email_verified / created_at),转 [`User`]。
+/// `users` 表的读回行(id / username / email / email_verified / phone / created_at),转 [`User`]。
 #[derive(sqlx::FromRow)]
 struct UserRow {
     id: Uuid,
     username: String,
     email: Option<String>,
     email_verified: bool,
+    phone: Option<String>,
     created_at: OffsetDateTime,
 }
 
@@ -41,9 +46,19 @@ impl From<UserRow> for User {
             username: row.username,
             email: row.email,
             email_verified: row.email_verified,
+            phone: row.phone,
             created_at: row.created_at,
         }
     }
+}
+
+/// 建 `users` 行要写的列:`NewUser` 和 `NewPhoneUser` 归一成它(密码另插 `user_password`)。
+struct UserFields<'fields> {
+    username: &'fields str,
+    email: Option<&'fields str>,
+    phone: Option<&'fields str>,
+    /// 撞唯一时的冲突消息。
+    taken: &'static str,
 }
 
 /// admin 列表的读回行:用户列 + `roles`(平台角色名 `text[]`),转 [`UserListRow`]。
@@ -110,12 +125,12 @@ fn apply_user_filters(query: &mut SelectStatement, filter: &UserListFilter) {
     }
 }
 
-/// 建号三处(create / create_with_roles / create_with_membership)共用:在调用方事务里插 users + user_password
-/// (凭据分表),返回新用户。username / email 撞存活唯一索引 → `Conflict`。
-async fn insert_user_with_password(
+/// 建号四处共用:在调用方事务里插一行 users,返回新用户。username / email / phone 撞存活唯一索引 → `Conflict`
+/// (消息取 `fields.taken`)。
+async fn insert_user(
     tx: &mut Transaction<'_, Postgres>,
     id: Uuid,
-    new_user: NewUser<'_>,
+    fields: UserFields<'_>,
     by: Option<&str>,
 ) -> Result<User, IdmError> {
     let (users_sql, users_values) = Query::insert()
@@ -124,13 +139,15 @@ async fn insert_user_with_password(
             Users::Id,
             Users::Username,
             Users::Email,
+            Users::Phone,
             Users::CreatedBy,
             Users::UpdatedBy,
         ])
         .values_panic([
             id.into(),
-            new_user.username.to_owned().into(),
-            new_user.email.map(str::to_owned).into(),
+            fields.username.to_owned().into(),
+            fields.email.map(str::to_owned).into(),
+            fields.phone.map(str::to_owned).into(),
             by.into(),
             by.into(),
         ])
@@ -139,13 +156,32 @@ async fn insert_user_with_password(
             Users::Username,
             Users::Email,
             Users::EmailVerified,
+            Users::Phone,
             Users::CreatedAt,
         ]))
         .build_sqlx(PostgresQueryBuilder);
     let row: UserRow = sqlx::query_as_with(AssertSqlSafe(users_sql), users_values)
         .fetch_one(&mut **tx)
         .await
-        .map_err(|e| pg_support::map_unique(e, USER_TAKEN))?;
+        .map_err(|e| pg_support::map_unique(e, fields.taken))?;
+    Ok(User::from(row))
+}
+
+/// 带密码建号三处(create / create_with_roles / create_with_membership)共用:在调用方事务里插 users +
+/// user_password(凭据分表),返回新用户。username / email 撞存活唯一索引 → `Conflict`。
+async fn insert_user_with_password(
+    tx: &mut Transaction<'_, Postgres>,
+    id: Uuid,
+    new_user: NewUser<'_>,
+    by: Option<&str>,
+) -> Result<User, IdmError> {
+    let fields = UserFields {
+        username: new_user.username,
+        email: new_user.email,
+        phone: None,
+        taken: USER_TAKEN,
+    };
+    let user = insert_user(tx, id, fields, by).await?;
 
     let (password_sql, password_values) = Query::insert()
         .into_table(UserPassword::Table)
@@ -156,7 +192,60 @@ async fn insert_user_with_password(
         .execute(&mut **tx)
         .await
         .map_err(|e| IdmError::Internal(e.into()))?;
-    Ok(User::from(row))
+    Ok(user)
+}
+
+/// 注册时在调用方事务里把刚建的账号加入 `tenant_id`:租户存活且 active(`FOR SHARE` 挡住同时进行的软删 /
+/// 停用)→ 插 tenant_members + member_roles、发 `tenant.member_added`,返回 `true`;否则什么都不写,返回 `false`
+/// (只建账号)。任一 role_id 不存在 → FK → `NotFound`。
+async fn join_signup_tenant(
+    tx: &mut Transaction<'_, Postgres>,
+    tenant_id: Uuid,
+    user_id: Uuid,
+    role_ids: &[Uuid],
+    by: Option<&str>,
+) -> Result<bool, IdmError> {
+    let joinable: Option<i32> = sqlx::query_scalar(
+        "select 1 from tenants where id = $1 and deleted_at is null and status = 'active' for share",
+    )
+    .bind(tenant_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(pg_support::internal)?;
+    if joinable.is_none() {
+        return Ok(false);
+    }
+    let (member_sql, member_values) = Query::insert()
+        .into_table(TenantMembers::Table)
+        .columns([
+            TenantMembers::TenantId,
+            TenantMembers::UserId,
+            TenantMembers::AddedBy,
+        ])
+        .values_panic([tenant_id.into(), user_id.into(), by.into()])
+        .build_sqlx(PostgresQueryBuilder);
+    sqlx::query_with(AssertSqlSafe(member_sql), member_values)
+        .execute(&mut **tx)
+        .await
+        .map_err(pg_support::internal)?;
+    let member = MemberKey { tenant_id, user_id };
+    pg_support::insert_member_roles(tx, member, role_ids, by).await?;
+    let membership = pg_support::fetch_membership(&mut **tx, member)
+        .await?
+        .ok_or_else(|| IdmError::Internal(anyhow::anyhow!("刚插入的成员读不回")))?;
+    pg_support::emit_outbox(
+        tx,
+        "tenant.member_added",
+        tenant_id,
+        event_payload::member(
+            tenant_id,
+            user_id,
+            Some(membership.status),
+            Some(&membership.roles),
+        ),
+    )
+    .await?;
+    Ok(true)
 }
 
 /// 用户仓储的 Postgres 实现。连接池的 role 须以 idm schema 为 search_path。
@@ -180,6 +269,7 @@ struct UserHashRow {
     username: String,
     email: Option<String>,
     email_verified: bool,
+    phone: Option<String>,
     created_at: OffsetDateTime,
     password_hash: String,
 }
@@ -220,6 +310,7 @@ impl UserRepo for PgUserRepo {
             .column((Users::Table, Users::Username))
             .column((Users::Table, Users::Email))
             .column((Users::Table, Users::EmailVerified))
+            .column((Users::Table, Users::Phone))
             .column((Users::Table, Users::CreatedAt))
             .column((UserPassword::Table, UserPassword::PasswordHash))
             .from(Users::Table)
@@ -245,10 +336,33 @@ impl UserRepo for PgUserRepo {
                 username: row.username,
                 email: row.email,
                 email_verified: row.email_verified,
+                phone: row.phone,
                 created_at: row.created_at,
             },
             password_hash: row.password_hash,
         }))
+    }
+
+    #[tracing::instrument(name = "pg.users.find_by_phone", skip_all)]
+    async fn find_by_phone(&self, phone: &str) -> Result<Option<User>, IdmError> {
+        let (sql, values) = Query::select()
+            .columns([
+                Users::Id,
+                Users::Username,
+                Users::Email,
+                Users::EmailVerified,
+                Users::Phone,
+                Users::CreatedAt,
+            ])
+            .from(Users::Table)
+            .and_where(Expr::col(Users::Phone).eq(phone))
+            .and_where(Expr::col(Users::DeletedAt).is_null())
+            .build_sqlx(PostgresQueryBuilder);
+        let row: Option<UserRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(pg_support::internal)?;
+        Ok(row.map(User::from))
     }
 
     #[tracing::instrument(name = "pg.users.find_by_id", skip_all)]
@@ -259,6 +373,7 @@ impl UserRepo for PgUserRepo {
                 Users::Username,
                 Users::Email,
                 Users::EmailVerified,
+                Users::Phone,
                 Users::CreatedAt,
             ])
             .from(Users::Table)
@@ -284,6 +399,7 @@ impl UserRepo for PgUserRepo {
                 Users::Username,
                 Users::Email,
                 Users::EmailVerified,
+                Users::Phone,
                 Users::CreatedAt,
             ])
             .from(Users::Table)
@@ -327,6 +443,7 @@ impl UserRepo for PgUserRepo {
                 Users::Username,
                 Users::Email,
                 Users::EmailVerified,
+                Users::Phone,
                 Users::CreatedAt,
             ]))
             .build_sqlx(PostgresQueryBuilder);
@@ -418,6 +535,46 @@ impl UserRepo for PgUserRepo {
             .map_err(|e| IdmError::Internal(e.into()))
     }
 
+    #[tracing::instrument(name = "pg.users.set_initial_password", skip_all)]
+    async fn set_initial_password(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+    ) -> Result<(), IdmError> {
+        // 一个事务:锁住存活用户行(FOR SHARE:挡住同时进行的软删)→ 插 user_password,已有行即冲突。
+        let mut tx = self.pool.begin().await.map_err(pg_support::internal)?;
+        let alive: Option<i32> = sqlx::query_scalar(
+            "select 1 from users where id = $1 and deleted_at is null for share",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(pg_support::internal)?;
+        if alive.is_none() {
+            return Err(IdmError::NotFound);
+        }
+        // 主键冲突 do nothing:并发的两次设置,后提交的那个插到 0 行 → Conflict。
+        let (sql, values) = Query::insert()
+            .into_table(UserPassword::Table)
+            .columns([UserPassword::UserId, UserPassword::PasswordHash])
+            .values_panic([user_id.into(), password_hash.to_owned().into()])
+            .on_conflict(
+                OnConflict::column(UserPassword::UserId)
+                    .do_nothing()
+                    .to_owned(),
+            )
+            .build_sqlx(PostgresQueryBuilder);
+        let inserted = sqlx::query_with(AssertSqlSafe(sql), values)
+            .execute(&mut *tx)
+            .await
+            .map_err(pg_support::internal)?;
+        if inserted.rows_affected() == 0 {
+            return Err(IdmError::Conflict(PASSWORD_ALREADY_SET.to_owned()));
+        }
+        tx.commit().await.map_err(pg_support::internal)?;
+        Ok(())
+    }
+
     #[tracing::instrument(name = "pg.users.create_with_roles", skip_all)]
     async fn create_with_roles(
         &self,
@@ -494,48 +651,43 @@ impl UserRepo for PgUserRepo {
         )
         .await?;
 
-        // 租户须存活且 active(FOR SHARE:挡住同时进行的软删 / 停用);否则只建账号。
-        let joinable: Option<i32> = sqlx::query_scalar(
-            "select 1 from tenants where id = $1 and deleted_at is null and status = 'active' for share",
+        // 租户须存活且 active;否则只建账号。
+        join_signup_tenant(&mut tx, tenant_id, id, role_ids, by).await?;
+
+        tx.commit().await.map_err(pg_support::internal)?;
+        Ok(user)
+    }
+
+    #[tracing::instrument(name = "pg.users.create_phone_user_with_membership", skip_all)]
+    async fn create_phone_user_with_membership(
+        &self,
+        new_user: NewPhoneUser<'_>,
+        tenant_id: Option<Uuid>,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        let id = Uuid::now_v7();
+        // 一个事务:users(不插 user_password)+(租户可加入时)tenant_members + member_roles。
+        let mut tx = self.pool.begin().await.map_err(pg_support::internal)?;
+
+        let fields = UserFields {
+            username: new_user.username,
+            email: None,
+            phone: Some(new_user.phone),
+            taken: PHONE_USER_TAKEN,
+        };
+        let user = insert_user(&mut tx, id, fields, by).await?;
+
+        pg_support::emit_outbox(
+            &mut tx,
+            "user.created",
+            user.id,
+            event_payload::user_created(&user, &[]),
         )
-        .bind(tenant_id)
-        .fetch_optional(&mut *tx)
-        .await
-        .map_err(pg_support::internal)?;
-        if joinable.is_some() {
-            let (member_sql, member_values) = Query::insert()
-                .into_table(TenantMembers::Table)
-                .columns([
-                    TenantMembers::TenantId,
-                    TenantMembers::UserId,
-                    TenantMembers::AddedBy,
-                ])
-                .values_panic([tenant_id.into(), id.into(), by.into()])
-                .build_sqlx(PostgresQueryBuilder);
-            sqlx::query_with(AssertSqlSafe(member_sql), member_values)
-                .execute(&mut *tx)
-                .await
-                .map_err(pg_support::internal)?;
-            let member = MemberKey {
-                tenant_id,
-                user_id: id,
-            };
-            pg_support::insert_member_roles(&mut tx, member, role_ids, by).await?;
-            let membership = pg_support::fetch_membership(&mut *tx, member)
-                .await?
-                .ok_or_else(|| IdmError::Internal(anyhow::anyhow!("刚插入的成员读不回")))?;
-            pg_support::emit_outbox(
-                &mut tx,
-                "tenant.member_added",
-                tenant_id,
-                event_payload::member(
-                    tenant_id,
-                    id,
-                    Some(membership.status),
-                    Some(&membership.roles),
-                ),
-            )
-            .await?;
+        .await?;
+
+        if let Some(tenant_id) = tenant_id {
+            join_signup_tenant(&mut tx, tenant_id, id, role_ids, by).await?;
         }
 
         tx.commit().await.map_err(pg_support::internal)?;
@@ -568,6 +720,7 @@ impl UserRepo for PgUserRepo {
             .column((Users::Table, Users::Username))
             .column((Users::Table, Users::Email))
             .column((Users::Table, Users::EmailVerified))
+            .column((Users::Table, Users::Phone))
             .column((Users::Table, Users::CreatedAt))
             // roles 列:相关子查询聚合成 text[](按名排序,parity with 内存)。只取平台角色
             // (user_roles 里迁移残留的租户作用域行不显示,同 user_has_role_subquery)。

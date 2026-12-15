@@ -23,9 +23,10 @@ use crate::input::{ChangePasswordInput, LoginInput, RegisterInput};
 use crate::login_candidates::LoginEntry;
 use crate::password_hasher::{FakeHasher, PasswordHasher};
 use crate::repo::{
-    InMemoryMemberRepo, InMemoryRoleRepo, InMemorySessionRepo, InMemoryTenantRepo,
-    InMemoryUserRepo, MemberRepo, NewRole, NewTenant, NewUser, RoleGrant, RoleRepo, Session,
-    SessionRepo, TenantRepo, UserRepo,
+    InMemoryMemberRepo, InMemoryOutboxRepo, InMemoryRoleRepo, InMemorySessionRepo,
+    InMemoryTenantRepo, InMemoryUserRepo, ListPage, ListResult, MemberRepo, NewPhoneUser, NewRole,
+    NewTenant, NewUser, OutboxRepo, RoleGrant, RoleRepo, Session, SessionRepo, SortDirection,
+    TenantRepo, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
 };
 use crate::tenant::{DEFAULT_TENANT_ID, MemberKey, MemberStatus, RoleScope, TenantStatus};
 use crate::token::{TokenClaims, TokenSigner, TokenVerifier};
@@ -1233,4 +1234,340 @@ async fn token_claims_carry_tenant_slug_and_name() {
             (None, None)
         ]
     );
+}
+
+// ── 手机号登录 / 注册 / 设初始密码 ──
+
+const PHONE: &str = "+8613800000000";
+
+/// 手机号注册生成的用户名:`u` + 10 位小写字母数字。
+fn is_generated_username(username: &str) -> bool {
+    username.len() == 11
+        && username.starts_with('u')
+        && username[1..]
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+}
+
+#[tokio::test]
+async fn login_with_unknown_verified_phone_is_not_found() {
+    let service = isolated_service();
+    let result = service.login_with_verified_phone(PHONE).await;
+    assert!(matches!(result, Err(IdmError::NotFound)), "{result:?}");
+}
+
+/// 注册:生成用户名、带手机号、像 `register` 一样进注册租户并发 user.created;之后能用手机号登录,
+/// 但没有密码,用户名 + 密码登录不了。
+#[tokio::test]
+async fn register_with_verified_phone_then_log_in_with_it() {
+    let env = new_env();
+    env.tenant_role("user").await;
+    let outbox = InMemoryOutboxRepo::new_shared_with(&env.users);
+    let registered = env
+        .service
+        .register_with_verified_phone(" +8613800000000 ", Some("sms"))
+        .await
+        .unwrap();
+    assert_eq!(
+        registered.user.phone.as_deref(),
+        Some(PHONE),
+        "去掉首尾空白后入库"
+    );
+    assert!(
+        is_generated_username(&registered.user.username),
+        "{}",
+        registered.user.username
+    );
+    assert_eq!(registered.tenant_id, Some(DEFAULT_TENANT_ID));
+    assert_eq!(registered.tenant_roles, vec!["user".to_owned()]);
+    assert_eq!(env.claims(&registered).username, registered.user.username);
+
+    let events = outbox.poll_unpublished(100).await.unwrap();
+    let event_types: Vec<&str> = events
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .collect();
+    assert_eq!(event_types, vec!["user.created", "tenant.member_added"]);
+    assert_eq!(events[0].aggregate_id, registered.user.id);
+    assert_eq!(events[0].payload["phone"], PHONE);
+    assert_eq!(events[0].payload["username"], registered.user.username);
+
+    let logged_in = env.service.login_with_verified_phone(PHONE).await.unwrap();
+    assert_eq!(logged_in.user.id, registered.user.id);
+    assert_eq!(logged_in.tenant_id, Some(DEFAULT_TENANT_ID));
+    assert_ne!(logged_in.session_id, registered.session_id);
+
+    let by_password = env
+        .service
+        .login(login_input(&registered.user.username, "password123"))
+        .await;
+    assert!(
+        matches!(by_password, Err(IdmError::InvalidCredentials(_))),
+        "没有密码的账号不能用密码登录: {by_password:?}"
+    );
+}
+
+#[tokio::test]
+async fn register_with_verified_phone_without_signup_tenant_only_creates_account() {
+    let env = new_env_with(|builder| builder.signup_tenant(None));
+    let registered = env
+        .service
+        .register_with_verified_phone(PHONE, None)
+        .await
+        .unwrap();
+    assert_eq!(registered.tenant_id, None);
+    assert!(
+        env.service
+            .my_tenants(registered.user.id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn register_with_a_taken_phone_is_conflict() {
+    let service = isolated_service();
+    let first = service
+        .register_with_verified_phone(PHONE, None)
+        .await
+        .unwrap();
+    let second = service.register_with_verified_phone(PHONE, None).await;
+    assert!(matches!(second, Err(IdmError::Conflict(_))), "{second:?}");
+    // 第一个账号不受影响
+    let logged_in = service.login_with_verified_phone(PHONE).await.unwrap();
+    assert_eq!(logged_in.user.id, first.user.id);
+}
+
+/// 设了初始密码就能用用户名 + 密码登录;再设(或给本来就有密码的账号设)→ `Conflict`。
+#[tokio::test]
+async fn set_initial_password_enables_password_login_once() {
+    let service = isolated_service();
+    let registered = service
+        .register_with_verified_phone(PHONE, None)
+        .await
+        .unwrap();
+    service
+        .set_initial_password(registered.user.id, "password123".to_owned())
+        .await
+        .unwrap();
+    let logged_in = service
+        .login(login_input(&registered.user.username, "password123"))
+        .await
+        .unwrap();
+    assert_eq!(logged_in.user.id, registered.user.id);
+
+    let again = service
+        .set_initial_password(registered.user.id, "password456".to_owned())
+        .await;
+    assert!(matches!(again, Err(IdmError::Conflict(_))), "{again:?}");
+    // 密码没被换掉
+    assert!(
+        service
+            .login(login_input(&registered.user.username, "password123"))
+            .await
+            .is_ok()
+    );
+
+    let with_password = service
+        .register(register_input("alice"), None)
+        .await
+        .unwrap();
+    let result = service
+        .set_initial_password(with_password.user.id, "password456".to_owned())
+        .await;
+    assert!(matches!(result, Err(IdmError::Conflict(_))), "{result:?}");
+
+    let unknown = service
+        .set_initial_password(Uuid::now_v7(), "password456".to_owned())
+        .await;
+    assert!(matches!(unknown, Err(IdmError::NotFound)), "{unknown:?}");
+}
+
+/// 不是 E.164 的号码:登录和注册都 `InvalidInput`,什么都不建;8 位和 15 位是边界内。
+#[tokio::test]
+async fn phone_methods_reject_numbers_that_are_not_e164() {
+    let service = isolated_service();
+    let invalid_phones = [
+        "",
+        "+",
+        "13800000000",
+        "8613800000000+",
+        "+1234567",
+        "+1234567890123456",
+        "+86 138 0000 0000",
+        "+86-13800000000",
+        "+86138abc0000",
+        "\u{ff0b}8613800000000",
+        "+\u{0661}\u{0662}\u{0663}\u{0664}\u{0665}\u{0666}\u{0667}\u{0668}",
+    ];
+    for phone in invalid_phones {
+        let login = service.login_with_verified_phone(phone).await;
+        assert!(
+            matches!(login, Err(IdmError::InvalidInput(_))),
+            "{phone:?}: {login:?}"
+        );
+        let register = service.register_with_verified_phone(phone, None).await;
+        assert!(
+            matches!(register, Err(IdmError::InvalidInput(_))),
+            "{phone:?}: {register:?}"
+        );
+    }
+    for phone in ["+12345678", "+123456789012345"] {
+        let registered = service
+            .register_with_verified_phone(phone, None)
+            .await
+            .unwrap_or_else(|e| panic!("{phone} 应该合法: {e:?}"));
+        assert_eq!(registered.user.phone.as_deref(), Some(phone));
+    }
+}
+
+/// 生成的用户名撞名就换一个再试;一直撞 → 有限次后 `Internal`(不无限重试)。
+#[tokio::test]
+async fn register_with_verified_phone_retries_a_taken_username() {
+    let service = |conflicts: usize| {
+        let users = Arc::new(UsernameCollisions {
+            inner: InMemoryUserRepo::new(),
+            conflicts_left: AtomicUsize::new(conflicts),
+            attempts: AtomicUsize::new(0),
+        });
+        let service = AuthService::builder(
+            Arc::clone(&users),
+            InMemorySessionRepo::new(),
+            InMemoryRoleRepo::new(),
+            InMemoryMemberRepo::new(),
+        )
+        .hs256_secret("secret")
+        .unwrap()
+        .hasher(FakeHasher)
+        .signup_roles(NO_SIGNUP_ROLES)
+        .build();
+        (service, users)
+    };
+
+    let (retrying, users) = service(2);
+    let registered = retrying
+        .register_with_verified_phone(PHONE, None)
+        .await
+        .unwrap();
+    assert_eq!(users.attempts.load(Ordering::SeqCst), 3);
+    assert!(is_generated_username(&registered.user.username));
+
+    let (exhausted, users) = service(usize::MAX);
+    let result = exhausted.register_with_verified_phone(PHONE, None).await;
+    assert!(matches!(result, Err(IdmError::Internal(_))), "{result:?}");
+    assert_eq!(users.attempts.load(Ordering::SeqCst), 5);
+}
+
+/// 前 `conflicts_left` 次手机号建号假装用户名撞了(`Conflict`,手机号并没有被占),其余全部转给内存仓储。
+struct UsernameCollisions {
+    inner: InMemoryUserRepo,
+    conflicts_left: AtomicUsize,
+    attempts: AtomicUsize,
+}
+
+#[async_trait]
+impl UserRepo for UsernameCollisions {
+    async fn create(&self, user: NewUser<'_>, by: Option<&str>) -> Result<User, IdmError> {
+        self.inner.create(user, by).await
+    }
+
+    async fn find_by_identifier(&self, identifier: &str) -> Result<Option<UserWithHash>, IdmError> {
+        self.inner.find_by_identifier(identifier).await
+    }
+
+    async fn find_by_id(&self, id: Uuid) -> Result<User, IdmError> {
+        self.inner.find_by_id(id).await
+    }
+
+    async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<User>, IdmError> {
+        self.inner.find_by_ids(ids).await
+    }
+
+    async fn update(
+        &self,
+        id: Uuid,
+        username: &str,
+        email: Option<&str>,
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        self.inner.update(id, username, email, by).await
+    }
+
+    async fn soft_delete(&self, id: Uuid, by: Option<&str>) -> Result<(), IdmError> {
+        self.inner.soft_delete(id, by).await
+    }
+
+    async fn update_password(&self, user_id: Uuid, password_hash: &str) -> Result<(), IdmError> {
+        self.inner.update_password(user_id, password_hash).await
+    }
+
+    async fn password_hash(&self, user_id: Uuid) -> Result<Option<String>, IdmError> {
+        self.inner.password_hash(user_id).await
+    }
+
+    async fn list(
+        &self,
+        filter: &UserListFilter,
+        sort_by: UserSortBy,
+        direction: SortDirection,
+        page: &ListPage,
+    ) -> Result<ListResult<UserListRow>, IdmError> {
+        self.inner.list(filter, sort_by, direction, page).await
+    }
+
+    async fn create_with_roles(
+        &self,
+        user: NewUser<'_>,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        self.inner.create_with_roles(user, role_ids, by).await
+    }
+
+    async fn create_with_membership(
+        &self,
+        user: NewUser<'_>,
+        tenant_id: Uuid,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        self.inner
+            .create_with_membership(user, tenant_id, role_ids, by)
+            .await
+    }
+
+    async fn find_by_phone(&self, phone: &str) -> Result<Option<User>, IdmError> {
+        self.inner.find_by_phone(phone).await
+    }
+
+    async fn create_phone_user_with_membership(
+        &self,
+        user: NewPhoneUser<'_>,
+        tenant_id: Option<Uuid>,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        self.attempts.fetch_add(1, Ordering::SeqCst);
+        // 每个用例只有一个调用方,先读后减不会和别人交错。
+        if self.conflicts_left.load(Ordering::SeqCst) > 0 {
+            self.conflicts_left.fetch_sub(1, Ordering::SeqCst);
+            return Err(IdmError::Conflict(
+                "Username or phone already taken".to_owned(),
+            ));
+        }
+        self.inner
+            .create_phone_user_with_membership(user, tenant_id, role_ids, by)
+            .await
+    }
+
+    async fn set_initial_password(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+    ) -> Result<(), IdmError> {
+        self.inner
+            .set_initial_password(user_id, password_hash)
+            .await
+    }
 }

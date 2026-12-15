@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::in_memory_support::{MemberRecord, OutboxStore, RoleStore, TenantStore, UserRow};
 use super::list_page::{ListPage, ListResult, SortDirection};
 use super::user_repo::{
-    NewUser, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
+    NewPhoneUser, NewUser, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
 };
 use super::{event_payload, in_memory_support};
 use crate::idm_error::IdmError;
@@ -21,6 +21,44 @@ use crate::tenant::{MemberKey, MemberStatus, TenantStatus};
 
 /// 用户名 / 邮箱撞存活用户时的冲突消息(与 PG 实现同文)。
 const USER_TAKEN: &str = "Username or email already taken";
+/// 手机号建号时用户名 / 手机号撞存活用户的冲突消息(与 PG 实现同文)。
+const PHONE_USER_TAKEN: &str = "Username or phone already taken";
+/// 设初始密码时已有密码的冲突消息(与 PG 实现同文)。
+const PASSWORD_ALREADY_SET: &str = "Password already set";
+
+/// 建号要写的列:`NewUser`(带密码)和 `NewPhoneUser`(带手机号、没有密码)归一成它。
+struct UserFields<'fields> {
+    username: &'fields str,
+    email: Option<&'fields str>,
+    phone: Option<&'fields str>,
+    password_hash: Option<&'fields str>,
+    /// 撞唯一时的冲突消息。
+    taken: &'static str,
+}
+
+impl<'fields> From<NewUser<'fields>> for UserFields<'fields> {
+    fn from(user: NewUser<'fields>) -> Self {
+        Self {
+            username: user.username,
+            email: user.email,
+            phone: None,
+            password_hash: Some(user.password_hash),
+            taken: USER_TAKEN,
+        }
+    }
+}
+
+impl<'fields> From<NewPhoneUser<'fields>> for UserFields<'fields> {
+    fn from(user: NewPhoneUser<'fields>) -> Self {
+        Self {
+            username: user.username,
+            email: None,
+            phone: Some(user.phone),
+            password_hash: None,
+            taken: PHONE_USER_TAKEN,
+        }
+    }
+}
 
 /// 排序方向套到一个原始 `Ordering` 上。
 fn apply_direction(ordering: Ordering, direction: SortDirection) -> Ordering {
@@ -61,27 +99,29 @@ fn compare_rows(
     primary.then_with(|| apply_direction(left.id.cmp(&right.id), direction))
 }
 
-/// 建号三处(create / create_with_roles / create_with_membership)共用:查重 → `precheck` → 写用户行。
-/// `precheck` 在查重**之后**、写入**之前**跑(镜像 PG 先撞唯一索引、再撞后续外键的错误优先级),失败则不写;
-/// 其返回值原样带回给调用方。
+/// 建号四处(create / create_with_roles / create_with_membership / create_phone_user_with_membership)共用:
+/// 查重 → `precheck` → 写用户行。`precheck` 在查重**之后**、写入**之前**跑(镜像 PG 先撞唯一索引、再撞后续外键的
+/// 错误优先级),失败则不写;其返回值原样带回给调用方。
 fn insert_user_row<T>(
     store: &mut HashMap<Uuid, UserRow>,
-    new_user: NewUser<'_>,
+    fields: UserFields<'_>,
     precheck: impl FnOnce() -> Result<T, IdmError>,
 ) -> Result<(User, T), IdmError> {
-    let taken = store
-        .values()
-        .any(|row| row.takes(new_user.username, new_user.email));
+    let taken = store.values().any(|row| {
+        row.takes(fields.username, fields.email)
+            || fields.phone.is_some_and(|phone| row.takes_phone(phone))
+    });
     if taken {
-        return Err(IdmError::Conflict(USER_TAKEN.to_owned()));
+        return Err(IdmError::Conflict(fields.taken.to_owned()));
     }
     let extra = precheck()?;
     let row = UserRow {
         id: Uuid::now_v7(),
-        username: new_user.username.to_owned(),
-        email: new_user.email.map(str::to_owned),
+        username: fields.username.to_owned(),
+        email: fields.email.map(str::to_owned),
         email_verified: false,
-        password_hash: new_user.password_hash.to_owned(),
+        phone: fields.phone.map(str::to_owned),
+        password_hash: fields.password_hash.map(str::to_owned),
         created_at: OffsetDateTime::now_utc(),
         deleted_at: None,
     };
@@ -111,13 +151,38 @@ impl InMemoryUserRepo {
     pub fn new() -> Self {
         Self::default()
     }
+
+    /// 注册时把刚建的账号加为 `tenant_id` 的 active 成员、授 `role_ids`,发 `tenant.member_added`
+    /// (`create_with_membership` / `create_phone_user_with_membership` 共用;租户能否加入、角色是否存在由调用方先校验)。
+    fn add_signup_member(&self, tenant_id: Uuid, user_id: Uuid, role_ids: &[Uuid]) {
+        let ids = in_memory_support::dedup_ids(role_ids);
+        let names = in_memory_support::tenant_role_names(&self.roles, &ids);
+        in_memory_support::lock(&self.tenants.members).push(MemberRecord {
+            key: MemberKey { tenant_id, user_id },
+            status: MemberStatus::Active,
+            last_used_at: None,
+            role_ids: ids,
+        });
+        self.outbox.emit(
+            "tenant.member_added",
+            tenant_id,
+            event_payload::member(tenant_id, user_id, Some(MemberStatus::Active), Some(&names)),
+        );
+    }
+
+    /// 租户存活且 active(注册能加入它)。
+    fn joinable(&self, tenant_id: Uuid) -> bool {
+        let tenants = in_memory_support::lock(&self.tenants.tenants);
+        TenantStore::find_alive(&tenants, tenant_id)
+            .is_some_and(|tenant| tenant.status == TenantStatus::Active)
+    }
 }
 
 #[async_trait]
 impl UserRepo for InMemoryUserRepo {
     async fn create(&self, user: NewUser<'_>, _by: Option<&str>) -> Result<User, IdmError> {
         let mut store = in_memory_support::lock(&self.store);
-        let (created, ()) = insert_user_row(&mut store, user, || Ok(()))?;
+        let (created, ()) = insert_user_row(&mut store, user.into(), || Ok(()))?;
         drop(store);
         self.outbox.emit(
             "user.created",
@@ -129,11 +194,24 @@ impl UserRepo for InMemoryUserRepo {
 
     async fn find_by_identifier(&self, identifier: &str) -> Result<Option<UserWithHash>, IdmError> {
         let store = in_memory_support::lock(&self.store);
+        // 镜像 PG 的 inner join user_password:没有密码的账号(手机号注册、还没设密码)查不到。
         let found = store.values().find(|row| {
             row.is_alive()
+                && row.password_hash.is_some()
                 && (row.username == identifier || row.email.as_deref() == Some(identifier))
         });
-        Ok(found.map(|row| UserWithHash::new(row.to_user(), row.password_hash.clone())))
+        Ok(found.and_then(|row| {
+            let password_hash = row.password_hash.clone()?;
+            Some(UserWithHash::new(row.to_user(), password_hash))
+        }))
+    }
+
+    async fn find_by_phone(&self, phone: &str) -> Result<Option<User>, IdmError> {
+        let store = in_memory_support::lock(&self.store);
+        let found = store
+            .values()
+            .find(|row| row.is_alive() && row.phone.as_deref() == Some(phone));
+        Ok(found.map(UserRow::to_user))
     }
 
     async fn find_by_id(&self, id: Uuid) -> Result<User, IdmError> {
@@ -202,7 +280,10 @@ impl UserRepo for InMemoryUserRepo {
             .get_mut(&user_id)
             .filter(|row| row.is_alive())
             .ok_or(IdmError::NotFound)?;
-        row.password_hash = password_hash.to_owned();
+        // 镜像 PG 的 UPDATE user_password:还没有密码的账号改不到任何行(补设走 set_initial_password)。
+        if let Some(current) = row.password_hash.as_mut() {
+            password_hash.clone_into(current);
+        }
         Ok(())
     }
 
@@ -210,7 +291,24 @@ impl UserRepo for InMemoryUserRepo {
         Ok(in_memory_support::lock(&self.store)
             .get(&user_id)
             .filter(|row| row.is_alive())
-            .map(|row| row.password_hash.clone()))
+            .and_then(|row| row.password_hash.clone()))
+    }
+
+    async fn set_initial_password(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+    ) -> Result<(), IdmError> {
+        let mut store = in_memory_support::lock(&self.store);
+        let row = store
+            .get_mut(&user_id)
+            .filter(|row| row.is_alive())
+            .ok_or(IdmError::NotFound)?;
+        if row.password_hash.is_some() {
+            return Err(IdmError::Conflict(PASSWORD_ALREADY_SET.to_owned()));
+        }
+        row.password_hash = Some(password_hash.to_owned());
+        Ok(())
     }
 
     async fn create_with_roles(
@@ -221,7 +319,7 @@ impl UserRepo for InMemoryUserRepo {
     ) -> Result<User, IdmError> {
         let mut store = in_memory_support::lock(&self.store);
         // 查重之后、写入之前校验 role_ids 都是存活角色(镜像 PG user_roles 对 roles 的 FK),否则不动任何存储。
-        let (created, role_names) = insert_user_row(&mut store, user, || {
+        let (created, role_names) = insert_user_row(&mut store, user.into(), || {
             in_memory_support::resolve_role_names(&self.roles, role_ids)
         })?;
         drop(store);
@@ -247,11 +345,9 @@ impl UserRepo for InMemoryUserRepo {
     ) -> Result<User, IdmError> {
         let mut store = in_memory_support::lock(&self.store);
         // 查重之后、写入之前:校验角色(FK)+ 判断租户能不能加入(存活且 active;否则只建账号)。
-        let (created, joinable) = insert_user_row(&mut store, user, || {
+        let (created, joinable) = insert_user_row(&mut store, user.into(), || {
             in_memory_support::resolve_role_names(&self.roles, role_ids)?;
-            let tenants = in_memory_support::lock(&self.tenants.tenants);
-            Ok(TenantStore::find_alive(&tenants, tenant_id)
-                .is_some_and(|tenant| tenant.status == TenantStatus::Active))
+            Ok(self.joinable(tenant_id))
         })?;
         drop(store);
         self.outbox.emit(
@@ -261,27 +357,36 @@ impl UserRepo for InMemoryUserRepo {
         );
 
         if joinable {
-            let ids = in_memory_support::dedup_ids(role_ids);
-            let names = in_memory_support::tenant_role_names(&self.roles, &ids);
-            in_memory_support::lock(&self.tenants.members).push(MemberRecord {
-                key: MemberKey {
-                    tenant_id,
-                    user_id: created.id,
-                },
-                status: MemberStatus::Active,
-                last_used_at: None,
-                role_ids: ids,
-            });
-            self.outbox.emit(
-                "tenant.member_added",
-                tenant_id,
-                event_payload::member(
-                    tenant_id,
-                    created.id,
-                    Some(MemberStatus::Active),
-                    Some(&names),
-                ),
-            );
+            self.add_signup_member(tenant_id, created.id, role_ids);
+        }
+        Ok(created)
+    }
+
+    async fn create_phone_user_with_membership(
+        &self,
+        user: NewPhoneUser<'_>,
+        tenant_id: Option<Uuid>,
+        role_ids: &[Uuid],
+        _by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        let mut store = in_memory_support::lock(&self.store);
+        // 查重之后、写入之前:租户能加入才校验角色(镜像 PG 只在插 member_roles 时撞 FK),否则只建账号。
+        let (created, joined_tenant) = insert_user_row(&mut store, user.into(), || {
+            let Some(tenant_id) = tenant_id.filter(|tenant_id| self.joinable(*tenant_id)) else {
+                return Ok(None);
+            };
+            in_memory_support::resolve_role_names(&self.roles, role_ids)?;
+            Ok(Some(tenant_id))
+        })?;
+        drop(store);
+        self.outbox.emit(
+            "user.created",
+            created.id,
+            event_payload::user_created(&created, &[]),
+        );
+
+        if let Some(tenant_id) = joined_tenant {
+            self.add_signup_member(tenant_id, created.id, role_ids);
         }
         Ok(created)
     }

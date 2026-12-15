@@ -32,12 +32,14 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// 内存内部行:比 `User` 多 password_hash + deleted_at(DTO 不暴露)。
+/// `password_hash` 为 `None` = 没有密码(手机号注册、还没设初始密码;镜像 PG 没有 `user_password` 行)。
 pub(super) struct UserRow {
     pub(super) id: Uuid,
     pub(super) username: String,
     pub(super) email: Option<String>,
     pub(super) email_verified: bool,
-    pub(super) password_hash: String,
+    pub(super) phone: Option<String>,
+    pub(super) password_hash: Option<String>,
     pub(super) created_at: OffsetDateTime,
     pub(super) deleted_at: Option<OffsetDateTime>,
 }
@@ -49,6 +51,7 @@ impl UserRow {
             username: self.username.clone(),
             email: self.email.clone(),
             email_verified: self.email_verified,
+            phone: self.phone.clone(),
             created_at: self.created_at,
         }
     }
@@ -61,6 +64,11 @@ impl UserRow {
     pub(super) fn takes(&self, username: &str, email: Option<&str>) -> bool {
         self.is_alive()
             && (self.username == username || (email.is_some() && self.email.as_deref() == email))
+    }
+
+    /// 是否占用了手机号 `phone`(只看存活行,镜像 `users_phone_alive_uidx`)。
+    pub(super) fn takes_phone(&self, phone: &str) -> bool {
+        self.is_alive() && self.phone.as_deref() == Some(phone)
     }
 }
 

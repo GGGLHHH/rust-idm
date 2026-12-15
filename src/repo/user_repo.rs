@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::list_page::{ListPage, ListResult, SortDirection};
 use crate::idm_error::IdmError;
 
-/// 建号所需的字段(`create` / `create_with_roles` / `create_with_membership` 共用)。
+/// 建号所需的字段(`create` / `create_with_roles` / `create_with_membership` 共用;手机号建号见 [`NewPhoneUser`])。
 #[derive(Clone, Copy, Default, PartialEq)]
 #[allow(
     clippy::exhaustive_structs,
@@ -35,6 +35,20 @@ impl fmt::Debug for NewUser<'_> {
     }
 }
 
+/// 手机号建号所需的字段(`create_phone_user_with_membership` 用)。**没有密码**:手机号注册的账号不建
+/// `user_password` 行,之后经 [`UserRepo::set_initial_password`] 补设。
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[allow(
+    clippy::exhaustive_structs,
+    reason = "指南 non_exhaustive 结构体条款的 FRU 例外:调用方用 ..Default::default() 构造"
+)]
+pub struct NewPhoneUser<'fields> {
+    /// 用户名(调用方已归一;存活用户里唯一)。
+    pub username: &'fields str,
+    /// 手机号(E.164,调用方已校验;存活用户里唯一)。
+    pub phone: &'fields str,
+}
+
 /// 用户内部实体。读模型 `UserView` 由 service 转,审计字段不进 `UserView`(对外 DTO 归 app)。
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
@@ -47,12 +61,15 @@ pub struct User {
     pub email: Option<String>,
     /// 邮箱是否已验证(换邮箱即重置)。
     pub email_verified: bool,
+    /// 手机号(E.164,如 `+8613800000000`);没绑定为 `None`。
+    pub phone: Option<String>,
     /// 建号时刻。
     pub created_at: OffsetDateTime,
 }
 
 impl User {
-    /// 新账号:没有邮箱、未验证;按需再改公开字段。给自己实现 [`UserRepo`] 的调用方用。
+    /// 新账号:没有邮箱、未验证、没有手机号;按需再改公开字段(或接 [`Self::with_phone`])。
+    /// 给自己实现 [`UserRepo`] 的调用方用。
     #[must_use]
     pub fn new(id: Uuid, username: String, created_at: OffsetDateTime) -> Self {
         Self {
@@ -60,7 +77,17 @@ impl User {
             username,
             email: None,
             email_verified: false,
+            phone: None,
             created_at,
+        }
+    }
+
+    /// 带上手机号(E.164)。
+    #[must_use]
+    pub fn with_phone(self, phone: String) -> Self {
+        Self {
+            phone: Some(phone),
+            ..self
         }
     }
 }
@@ -108,6 +135,8 @@ pub struct UserListRow {
     pub email: Option<String>,
     /// 邮箱是否已验证。
     pub email_verified: bool,
+    /// 手机号(E.164);没绑定为 `None`。
+    pub phone: Option<String>,
     /// 建号时刻。
     pub created_at: OffsetDateTime,
     /// 存活的**平台**角色名(按名排序)。
@@ -123,6 +152,7 @@ impl UserListRow {
             username: user.username,
             email: user.email,
             email_verified: user.email_verified,
+            phone: user.phone,
             created_at: user.created_at,
             roles,
         }
@@ -233,6 +263,34 @@ pub trait UserRepo: Send + Sync {
         role_ids: &[Uuid],
         by: Option<&str>,
     ) -> Result<User, IdmError>;
+
+    /// 按手机号(E.164,调用方已校验)查存活用户。不存在 / 已软删 → `None`。
+    /// **不做所有权校验**:手机号是否属于调用者由消费方(短信验证码等)先确认。
+    async fn find_by_phone(&self, phone: &str) -> Result<Option<User>, IdmError>;
+
+    /// **手机号注册的原子单元**(一个事务:users +(租户可加入时)tenant_members + member_roles),**不建密码**
+    /// (没有 `user_password` 行:`find_by_identifier` / `password_hash` 查不到它的密码,之后经
+    /// [`Self::set_initial_password`] 补设)。`tenant_id` 为 `Some` 且该租户存活、active → 把账号加为 active 成员、
+    /// 授 `role_ids`(发 `user.created` + `tenant.member_added`,同 [`Self::create_with_membership`]);
+    /// `None` / 租户不存在 / 已软删 / 停用 → **只建账号**(只发 `user.created`,`role_ids` 不看)。
+    /// username 或 phone 已被存活用户占用 → `Conflict`;要加入租户时任一 role_id 不存在 → `NotFound`;
+    /// 失败整体回滚(不留账号)。
+    async fn create_phone_user_with_membership(
+        &self,
+        user: NewPhoneUser<'_>,
+        tenant_id: Option<Uuid>,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<User, IdmError>;
+
+    /// 给**还没有密码**的存活用户写入第一份密码 hash(手机号注册后补设密码)。不发事件(同 `update_password`)。
+    /// 已有密码 → `Conflict`(改密走 `update_password`,要先验旧密码);不存在 / 已软删 → `NotFound`。
+    /// 并发设置只有一个成功,其余 `Conflict`。
+    async fn set_initial_password(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+    ) -> Result<(), IdmError>;
 }
 
 /// 转发实现:`Arc<dyn UserRepo>` / `Arc<具体仓储>` 也是 `UserRepo`(下游运行时二选一实现时用)。
@@ -306,6 +364,29 @@ impl<T: UserRepo + ?Sized> UserRepo for Arc<T> {
             .create_with_membership(user, tenant_id, role_ids, by)
             .await
     }
+    async fn find_by_phone(&self, phone: &str) -> Result<Option<User>, IdmError> {
+        (**self).find_by_phone(phone).await
+    }
+
+    async fn create_phone_user_with_membership(
+        &self,
+        user: NewPhoneUser<'_>,
+        tenant_id: Option<Uuid>,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        (**self)
+            .create_phone_user_with_membership(user, tenant_id, role_ids, by)
+            .await
+    }
+
+    async fn set_initial_password(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+    ) -> Result<(), IdmError> {
+        (**self).set_initial_password(user_id, password_hash).await
+    }
 }
 
 /// 转发实现:同 `Arc<T>`,给独占所有权的 `Box<dyn UserRepo>` / `Box<具体实现>` 用。**每个方法都转发**。
@@ -378,5 +459,28 @@ impl<T: UserRepo + ?Sized> UserRepo for Box<T> {
         (**self)
             .create_with_membership(user, tenant_id, role_ids, by)
             .await
+    }
+    async fn find_by_phone(&self, phone: &str) -> Result<Option<User>, IdmError> {
+        (**self).find_by_phone(phone).await
+    }
+
+    async fn create_phone_user_with_membership(
+        &self,
+        user: NewPhoneUser<'_>,
+        tenant_id: Option<Uuid>,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        (**self)
+            .create_phone_user_with_membership(user, tenant_id, role_ids, by)
+            .await
+    }
+
+    async fn set_initial_password(
+        &self,
+        user_id: Uuid,
+        password_hash: &str,
+    ) -> Result<(), IdmError> {
+        (**self).set_initial_password(user_id, password_hash).await
     }
 }

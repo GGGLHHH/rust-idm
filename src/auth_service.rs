@@ -28,7 +28,9 @@ use crate::input::{ChangePasswordInput, LoginInput, RegisterInput, UpdateMeInput
 use crate::login_candidates::{LoginCandidates, LoginEntry};
 use crate::password_hasher::{Argon2Hasher, PasswordHasher};
 use crate::refresh_token::{self, RefreshToken};
-use crate::repo::{MemberRepo, NewUser, RoleRepo, Session, SessionRepo, User, UserRepo};
+use crate::repo::{
+    MemberRepo, NewPhoneUser, NewUser, RoleRepo, Session, SessionRepo, User, UserRepo,
+};
 use crate::tenant::{DEFAULT_TENANT_ID, MemberKey, Membership, RoleScope};
 use crate::token::{TokenClaims, TokenSigner, TokenVerifier};
 use crate::user_view::UserView;
@@ -39,6 +41,12 @@ const DEFAULT_SIGNUP_ROLE: &str = "user";
 const DEFAULT_ACCESS_TTL: Duration = Duration::minutes(15);
 /// 默认 refresh token 有效期:7 天。
 const DEFAULT_REFRESH_TTL: Duration = Duration::days(7);
+/// 手机号注册时生成用户名的最多次数(撞名就换一个再试)。36^10 的空间里连撞几次几乎不可能,用尽即装配 / 数据异常。
+const GENERATED_USERNAME_ATTEMPTS: usize = 5;
+/// 手机号已被存活账号占用时的冲突消息。
+const PHONE_TAKEN: &str = "Phone already registered";
+/// 设初始密码时账号已有密码的冲突消息(与仓储实现同文)。
+const PASSWORD_ALREADY_SET: &str = "Password already set";
 
 /// 认证服务。`U` / `S` / `R` / `M` = 用户 / 会话 / 角色 / 成员仓储。
 ///
@@ -132,6 +140,77 @@ where
         let user = self.check_credentials(input).await?;
         let tenant = self.enter_default_tenant(user.id).await?;
         self.issue_session(&user, tenant.as_ref(), None).await
+    }
+
+    /// 用**已验证的**手机号登录(不验密码):查存活账号 → 进 `last_used_at` 最近的有效租户(没有 → 平台上下文)
+    /// → 发会话,同 [`Self::login`]。
+    ///
+    /// **调用方必须已经验证过手机号的所有权**(短信验证码等,本库不发短信、不存验证码):本方法只认号码,
+    /// 拿到号码就能登录。`phone` 须是 E.164(`+` 加 8~15 位数字,如 `+8613800000000`),首尾空白会去掉。
+    ///
+    /// # Errors
+    ///
+    /// 手机号格式不对 → `InvalidInput`;没有绑定这个手机号的存活账号 → `NotFound`(消费方据此决定是否走
+    /// [`Self::register_with_verified_phone`]);仓储失败 → `Internal`。
+    pub async fn login_with_verified_phone(&self, phone: &str) -> Result<AuthOutcome, IdmError> {
+        let phone = e164_phone(phone)?;
+        let user = self
+            .users
+            .find_by_phone(phone)
+            .await?
+            .ok_or(IdmError::NotFound)?;
+        let tenant = self.enter_default_tenant(user.id).await?;
+        self.issue_session(&user, tenant.as_ref(), None).await
+    }
+
+    /// 用**已验证的**手机号注册(没有密码):生成用户名(`u` + 10 位随机小写字母数字,撞名换一个再试)→
+    /// 建账号并在同一事务里加入 `signup_tenant`、授 `signup_roles`(规则同 [`Self::register`])→ 像登录一样进入它。
+    /// 发 `user.created`(payload 带 `phone`)和加入租户时的 `tenant.member_added`,同 `register`。
+    /// 账号没有密码,用户名 / 邮箱 + 密码登录不了,要设密码用 [`Self::set_initial_password`]。
+    ///
+    /// **调用方必须已经验证过手机号的所有权**(短信验证码等):本方法不校验所有权。`phone` 格式要求同
+    /// [`Self::login_with_verified_phone`]。`by` = 审计主体。
+    ///
+    /// # Errors
+    ///
+    /// 手机号格式不对 → `InvalidInput`;手机号已被存活账号占用 → `Conflict`;注册角色配错 → `Internal`;
+    /// 连续几次生成的用户名都被占用、仓储失败 → `Internal`。
+    pub async fn register_with_verified_phone(
+        &self,
+        phone: &str,
+        by: Option<&str>,
+    ) -> Result<AuthOutcome, IdmError> {
+        let phone = e164_phone(phone)?;
+        let role_ids = match self.signup_tenant {
+            Some(_) => self.signup_role_ids().await?,
+            None => Vec::new(),
+        };
+        let user = self.create_phone_user(phone, &role_ids, by).await?;
+        let tenant = self.enter_default_tenant(user.id).await?;
+        self.issue_session(&user, tenant.as_ref(), by).await
+    }
+
+    /// 给**还没有密码**的账号(手机号注册的)设第一份密码:hash → 写入。之后可以用用户名 + 密码登录。
+    /// 不撤销现有会话(不是改密)。已有密码的要走 [`Self::change_password`](先验旧密码)。
+    ///
+    /// `user_id` = 调用方已认证的当前身份(消费方从 access token 取)。
+    ///
+    /// # Errors
+    ///
+    /// 已有密码 → `Conflict`;账号不存在 / 已软删 → `NotFound`;仓储 / 哈希失败 → `Internal`。
+    pub async fn set_initial_password(
+        &self,
+        user_id: Uuid,
+        password: String,
+    ) -> Result<(), IdmError> {
+        // 先查一次:已有密码就不白算 argon2(仓储写入时仍原子地再判一次,并发设置只有一个成功)。
+        if self.users.password_hash(user_id).await?.is_some() {
+            return Err(IdmError::Conflict(PASSWORD_ALREADY_SET.to_owned()));
+        }
+        let password_hash = self.hash_password(password).await?;
+        self.users
+            .set_initial_password(user_id, &password_hash)
+            .await
     }
 
     /// 登录,但**进哪里由消费方挑**(如后台登录:挑第一个有后台权限的租户,没有再看平台权限)。
@@ -357,6 +436,43 @@ where
         self.users.update_password(user_id, &new_hash).await?;
         self.sessions.revoke_all(user_id, None).await?;
         Ok(())
+    }
+
+    /// 建手机号账号:每次生成一个新用户名去建。撞了 `Conflict` 先看是不是手机号被占(是 → 原样报给调用方,
+    /// 换用户名也没用);不是就当用户名撞了,换一个再试,最多 [`GENERATED_USERNAME_ATTEMPTS`] 次。
+    async fn create_phone_user(
+        &self,
+        phone: &str,
+        role_ids: &[Uuid],
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        for _attempt in 0..GENERATED_USERNAME_ATTEMPTS {
+            let username = generated_username();
+            let new_user = NewPhoneUser {
+                username: &username,
+                phone,
+            };
+            let created = self
+                .users
+                .create_phone_user_with_membership(new_user, self.signup_tenant, role_ids, by)
+                .await;
+            match created {
+                Ok(user) => return Ok(user),
+                Err(IdmError::Conflict(_)) => {
+                    if self.users.find_by_phone(phone).await?.is_some() {
+                        return Err(IdmError::Conflict(PHONE_TAKEN.to_owned()));
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        tracing::error!(
+            attempts = GENERATED_USERNAME_ATTEMPTS,
+            "手机号注册:生成的用户名连续撞名"
+        );
+        Err(IdmError::Internal(anyhow::anyhow!(
+            "生成的用户名连续 {GENERATED_USERNAME_ATTEMPTS} 次都已被占用"
+        )))
     }
 
     /// 查用户(identifier = username 或 email)→ 验密。失败原因只供审计(见 [`CredentialFailure`])。
@@ -645,6 +761,54 @@ where
 /// 标识符归一:去空白 + 转小写(配合 username / email 存活唯一索引,避免大小写绕过唯一)。
 fn normalize_identifier(identifier: &str) -> String {
     identifier.trim().to_lowercase()
+}
+
+/// 校验 E.164 手机号:去首尾空白后须是 `+` 加 8~15 位 ASCII 数字(`users.phone` 唯一索引的键,格式不统一
+/// 就会出现同一个号码两个账号)。返回去掉空白的号码;不合法 → `InvalidInput`。
+fn e164_phone(phone: &str) -> Result<&str, IdmError> {
+    let phone = phone.trim();
+    let valid = phone.strip_prefix('+').is_some_and(|digits| {
+        (8..=15).contains(&digits.len()) && digits.bytes().all(|byte| byte.is_ascii_digit())
+    });
+    if valid {
+        Ok(phone)
+    } else {
+        Err(IdmError::InvalidInput(
+            "Phone must be in E.164 format, e.g. +8613800000000".to_owned(),
+        ))
+    }
+}
+
+/// 手机号注册的用户名:`u` + 10 位随机小写字母数字(操作系统随机数)。
+///
+/// 拒绝采样:只收小于 252(36 的 7 倍)的字节再取模,免得取模偏向前几个字符。操作系统的随机数源不可用时
+/// panic(同 refresh token:那种机器上任何令牌都不该发出去)。
+fn generated_username() -> String {
+    use rand::TryRng as _;
+    use rand::rngs::SysRng;
+
+    const ALPHABET: &[u8; 36] = b"abcdefghijklmnopqrstuvwxyz0123456789";
+    const RANDOM_LENGTH: usize = 10;
+    /// 小于它的字节取模 36 才均匀(36 × 7 = 252)。
+    const UNBIASED_BELOW: u8 = 252;
+
+    let mut username = String::with_capacity(1 + RANDOM_LENGTH);
+    username.push('u');
+    let mut bytes = [0u8; 16];
+    while username.len() < 1 + RANDOM_LENGTH {
+        SysRng
+            .try_fill_bytes(&mut bytes)
+            .expect("操作系统的随机数源不可用");
+        let accepted = bytes.iter().filter(|byte| **byte < UNBIASED_BELOW);
+        for byte in accepted {
+            if username.len() == 1 + RANDOM_LENGTH {
+                break;
+            }
+            let index = usize::from(*byte) % ALPHABET.len();
+            username.push(char::from(ALPHABET[index]));
+        }
+    }
+    username
 }
 
 // 单元测试在同目录的 `auth_service_tests.rs`(占了原文件的大半)。用 `#[path]` 挂进来而不是建

@@ -17,6 +17,8 @@ pub struct UserView {
     pub email: Option<String>,
     /// 邮箱是否已验证。
     pub email_verified: bool,
+    /// 手机号(E.164);没绑定为 `None`。
+    pub phone: Option<String>,
     /// 平台角色名。
     pub roles: Vec<String>,
 }
@@ -28,6 +30,7 @@ impl UserView {
             username: user.username.clone(),
             email: user.email.clone(),
             email_verified: user.email_verified,
+            phone: user.phone.clone(),
             roles,
         }
     }

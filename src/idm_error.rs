@@ -40,9 +40,15 @@ pub enum IdmError {
     #[error("forbidden")]
     Forbidden,
 
-    /// 资源冲突(用户名 / 邮箱已占用)。消息写给用户、可回传。
+    /// 资源冲突(用户名 / 邮箱 / 手机号已占用、初始密码已设过)。消息写给用户、可回传。
     #[error("conflict: {0}")]
     Conflict(String),
+
+    /// 输入不合法(如手机号不是 E.164)。消息写给用户、可回传;消费方映射成 400 / 422。
+    /// 0.10.0 新增(本枚举是 `#[non_exhaustive]`,不算破坏性):大部分输入仍由消费方在 HTTP 边界校验,
+    /// 只有本库自己必须守的格式(手机号是唯一索引的键)在 service 里再校验一次。
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 
     /// 兜底:任何 anyhow 错误(DB / IO / 依赖)。原始细节交 app 落日志、绝不进响应体。
     // 带模块名写 `anyhow::Error`:`Error` 是常见名,指南「Type names should be imported and used

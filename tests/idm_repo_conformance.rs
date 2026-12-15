@@ -8,9 +8,9 @@
 
 use idm::{
     DEFAULT_TENANT_ID, IdmError, ListPage, ListResult, MemberKey, MemberRepo, MemberStatus,
-    Membership, NewRole, NewTenant, NewUser, OutboxRecord, OutboxRepo, RoleGrant, RoleRepo,
-    RoleScope, SessionRepo, SortDirection, TenantRepo, TenantStatus, UserListFilter, UserListRow,
-    UserRepo, UserSortBy,
+    Membership, NewPhoneUser, NewRole, NewTenant, NewUser, OutboxRecord, OutboxRepo, RoleGrant,
+    RoleRepo, RoleScope, SessionRepo, SortDirection, TenantRepo, TenantStatus, UserListFilter,
+    UserListRow, UserRepo, UserSortBy,
 };
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
@@ -3053,6 +3053,472 @@ mod idm_tenant_contract {
         );
     }
 
+    /// 手机号账号:`find_by_phone` 查得到(带 phone,`find_by_id` / `find_by_ids` / `list` 也带);没有密码
+    /// (`find_by_identifier` / `password_hash` 查不到);手机号 / 用户名撞存活账号 → `Conflict`,失败不留账号。
+    pub(crate) async fn phone_user_is_found_by_phone_and_unique(repos: Repos) {
+        let alice = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "alice",
+                    phone: "+8613800000001",
+                },
+                None,
+                &[],
+                Some("sms"),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alice.phone.as_deref(), Some("+8613800000001"));
+        assert!(alice.email.is_none());
+        let found = repos
+            .users
+            .find_by_phone("+8613800000001")
+            .await
+            .unwrap()
+            .expect("按手机号查得到");
+        assert_eq!(found, alice);
+        assert_eq!(
+            repos.users.find_by_id(alice.id).await.unwrap().phone,
+            alice.phone
+        );
+        assert_eq!(
+            repos.users.find_by_ids(&[alice.id]).await.unwrap()[0].phone,
+            alice.phone
+        );
+        assert!(
+            repos
+                .users
+                .find_by_phone("+8613800000002")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            repos
+                .users
+                .find_by_identifier("alice")
+                .await
+                .unwrap()
+                .is_none(),
+            "没有密码的账号不参与密码登录"
+        );
+        assert!(repos.users.password_hash(alice.id).await.unwrap().is_none());
+
+        // 同手机号、别的用户名 → Conflict,不留账号
+        let same_phone = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "alice2",
+                    phone: "+8613800000001",
+                },
+                None,
+                &[],
+                None,
+            )
+            .await;
+        assert!(
+            matches!(same_phone, Err(IdmError::Conflict(_))),
+            "{same_phone:?}"
+        );
+        // 同用户名、别的手机号 → Conflict,不留账号
+        let same_username = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "alice",
+                    phone: "+8613800000003",
+                },
+                None,
+                &[],
+                None,
+            )
+            .await;
+        assert!(
+            matches!(same_username, Err(IdmError::Conflict(_))),
+            "{same_username:?}"
+        );
+        assert!(
+            repos
+                .users
+                .find_by_phone("+8613800000003")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // 带密码建号也和手机号账号共用用户名唯一
+        let password_user = repos
+            .users
+            .create(
+                NewUser {
+                    username: "alice",
+                    password_hash: "h",
+                    ..NewUser::default()
+                },
+                None,
+            )
+            .await;
+        assert!(
+            matches!(password_user, Err(IdmError::Conflict(_))),
+            "{password_user:?}"
+        );
+        let bob = repos
+            .users
+            .create(
+                NewUser {
+                    username: "bob",
+                    password_hash: "h",
+                    ..NewUser::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(bob.phone.is_none());
+
+        let page = ListPage::Offset {
+            offset: 0,
+            limit: 10,
+            with_total: false,
+        };
+        let listed = repos
+            .users
+            .list(
+                &UserListFilter::default(),
+                UserSortBy::Username,
+                SortDirection::Ascending,
+                &page,
+            )
+            .await
+            .unwrap();
+        let phones: Vec<(&str, Option<&str>)> = listed
+            .rows
+            .iter()
+            .map(|row| (row.username.as_str(), row.phone.as_deref()))
+            .collect();
+        assert_eq!(
+            phones,
+            vec![("alice", Some("+8613800000001")), ("bob", None)]
+        );
+    }
+
+    /// 手机号建号 + 加入注册租户是一个原子单元(同 `create_with_membership`):租户可加入 → 成员 + 租户角色 +
+    /// `user.created`(带 phone)+ `tenant.member_added`;角色不存在 → `NotFound`、什么都不留;
+    /// `tenant_id = None` / 租户停用 → 只建账号、只发 `user.created`。
+    pub(crate) async fn create_phone_user_with_membership_is_atomic(repos: Repos) {
+        let member_role = repos
+            .roles
+            .upsert(
+                NewRole {
+                    name: "member",
+                    display_name: "Member",
+                    scope: RoleScope::Tenant,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        repos.drain_outbox().await;
+
+        let alice = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "alice",
+                    phone: "+8613800000001",
+                },
+                Some(DEFAULT_TENANT_ID),
+                &[member_role],
+                Some("sms"),
+            )
+            .await
+            .unwrap();
+        let membership = repos
+            .members
+            .get(MemberKey {
+                tenant_id: DEFAULT_TENANT_ID,
+                user_id: alice.id,
+            })
+            .await
+            .unwrap()
+            .expect("加入了注册租户");
+        assert_eq!(membership.status, MemberStatus::Active);
+        assert_eq!(membership.roles, vec!["member".to_owned()]);
+        let events = repos.outbox.poll_unpublished(100).await.unwrap();
+        let event_types: Vec<&str> = events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert_eq!(event_types, vec!["user.created", "tenant.member_added"]);
+        assert_eq!(events[0].aggregate_id, alice.id);
+        assert_eq!(events[0].payload["phone"], "+8613800000001");
+        assert_eq!(events[0].payload["email"], Value::Null);
+        assert_eq!(events[0].payload["roles"], serde_json::json!([]));
+        assert_eq!(events[1].payload["roles"], serde_json::json!(["member"]));
+        repos.drain_outbox().await;
+
+        // 角色不存在 → NotFound,账号 / 成员 / 事件都不留
+        let bogus_role = Uuid::now_v7();
+        let error = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "bob",
+                    phone: "+8613800000002",
+                },
+                Some(DEFAULT_TENANT_ID),
+                &[bogus_role],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, IdmError::NotFound), "{error:?}");
+        assert!(
+            repos
+                .users
+                .find_by_phone("+8613800000002")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(repos.outbox.poll_unpublished(100).await.unwrap().is_empty());
+
+        // 不加入租户 → 只建账号(role_ids 不看)
+        let carol = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "carol",
+                    phone: "+8613800000003",
+                },
+                None,
+                &[bogus_role],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            repos
+                .members
+                .get(MemberKey {
+                    tenant_id: DEFAULT_TENANT_ID,
+                    user_id: carol.id,
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let events = repos.outbox.poll_unpublished(100).await.unwrap();
+        let event_types: Vec<&str> = events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert_eq!(event_types, vec!["user.created"]);
+        repos.drain_outbox().await;
+
+        // 租户停用 → 只建账号
+        let club = repos
+            .tenants
+            .create(
+                NewTenant {
+                    slug: "club",
+                    name: "Club",
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        repos
+            .tenants
+            .set_status(club.id, TenantStatus::Suspended, None)
+            .await
+            .unwrap();
+        let dave = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "dave",
+                    phone: "+8613800000004",
+                },
+                Some(club.id),
+                &[member_role],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            repos
+                .members
+                .get(MemberKey {
+                    tenant_id: club.id,
+                    user_id: dave.id,
+                })
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    /// 手机号唯一只看存活账号:软删后同一个号码可以再注册(`find_by_phone` 查到的是新账号)。
+    pub(crate) async fn phone_is_reusable_after_soft_delete(repos: Repos) {
+        const PHONE: &str = "+8613800000001";
+        let first = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "alice",
+                    phone: PHONE,
+                },
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        repos.users.soft_delete(first.id, None).await.unwrap();
+        assert!(repos.users.find_by_phone(PHONE).await.unwrap().is_none());
+
+        let second = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "bob",
+                    phone: PHONE,
+                },
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_ne!(second.id, first.id);
+        let found = repos.users.find_by_phone(PHONE).await.unwrap().unwrap();
+        assert_eq!(found.id, second.id);
+        // 用户名同样可复用
+        let third = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "alice",
+                    phone: "+8613800000002",
+                },
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(third.username, "alice");
+    }
+
+    /// `set_initial_password`:没有密码的存活账号写一次;之后能按用户名查到 hash;再写 / 本来就有密码 → `Conflict`
+    /// (hash 不变);不存在 / 已软删 → `NotFound`;不发事件。`update_password` 对没有密码的账号什么都不写。
+    pub(crate) async fn set_initial_password_writes_only_once(repos: Repos) {
+        let alice = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "alice",
+                    phone: "+8613800000001",
+                },
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        repos
+            .users
+            .update_password(alice.id, "ignored")
+            .await
+            .unwrap();
+        assert!(
+            repos.users.password_hash(alice.id).await.unwrap().is_none(),
+            "update_password 不替没有密码的账号建密码"
+        );
+        repos.drain_outbox().await;
+
+        repos
+            .users
+            .set_initial_password(alice.id, "hash1")
+            .await
+            .unwrap();
+        assert_eq!(
+            repos
+                .users
+                .password_hash(alice.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("hash1")
+        );
+        let with_hash = repos
+            .users
+            .find_by_identifier("alice")
+            .await
+            .unwrap()
+            .expect("有密码后能按用户名查到");
+        assert_eq!(with_hash.user.id, alice.id);
+        assert_eq!(with_hash.user.phone.as_deref(), Some("+8613800000001"));
+        assert_eq!(with_hash.password_hash, "hash1");
+        assert!(repos.outbox.poll_unpublished(100).await.unwrap().is_empty());
+
+        let again = repos.users.set_initial_password(alice.id, "hash2").await;
+        assert!(matches!(again, Err(IdmError::Conflict(_))), "{again:?}");
+        assert_eq!(
+            repos
+                .users
+                .password_hash(alice.id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("hash1")
+        );
+
+        let bob = repos
+            .users
+            .create(
+                NewUser {
+                    username: "bob",
+                    password_hash: "bob-hash",
+                    ..NewUser::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let result = repos.users.set_initial_password(bob.id, "hash2").await;
+        assert!(matches!(result, Err(IdmError::Conflict(_))), "{result:?}");
+        assert_eq!(
+            repos.users.password_hash(bob.id).await.unwrap().as_deref(),
+            Some("bob-hash")
+        );
+
+        let unknown = repos
+            .users
+            .set_initial_password(Uuid::now_v7(), "hash2")
+            .await;
+        assert!(matches!(unknown, Err(IdmError::NotFound)), "{unknown:?}");
+
+        let carol = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "carol",
+                    phone: "+8613800000003",
+                },
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        repos.users.soft_delete(carol.id, None).await.unwrap();
+        let deleted = repos.users.set_initial_password(carol.id, "hash2").await;
+        assert!(matches!(deleted, Err(IdmError::NotFound)), "{deleted:?}");
+    }
+
     /// 同一批用例生成内存入口(默认 cargo test)和 PG 入口(pg-conformance)。
     macro_rules! both_backends {
         ($($case:ident),* $(,)?) => {
@@ -3096,6 +3562,10 @@ mod idm_tenant_contract {
         soft_deleted_user_not_addable_nor_listed_as_member,
         user_list_sees_platform_roles_only,
         session_revoke_reports_whether_it_revoked,
+        phone_user_is_found_by_phone_and_unique,
+        create_phone_user_with_membership_is_atomic,
+        phone_is_reusable_after_soft_delete,
+        set_initial_password_writes_only_once,
     );
 }
 

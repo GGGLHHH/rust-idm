@@ -6,13 +6,14 @@ use uuid::Uuid;
 use super::user_repo::User;
 use crate::tenant::{MemberStatus, Tenant};
 
-/// `user.created` 事件 payload(三处建号共用)。`roles` = 建号时授的平台角色名。
+/// `user.created` 事件 payload(四处建号共用)。`roles` = 建号时授的平台角色名。
 pub(crate) fn user_created(user: &User, roles: &[String]) -> Value {
     json!({
         "user_id": user.id,
         "username": user.username,
         "email": user.email,
         "email_verified": user.email_verified,
+        "phone": user.phone,
         "created_at": user.created_at,
         "roles": roles,
     })
