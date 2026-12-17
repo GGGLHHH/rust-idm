@@ -28,7 +28,7 @@ const PHONE_USER_TAKEN: &str = "Username or phone already taken";
 /// 设初始密码时已有密码的冲突消息(与内存实现同文)。
 const PASSWORD_ALREADY_SET: &str = "Password already set";
 
-/// `users` 表的读回行(id / username / email / email_verified / phone / created_at),转 [`User`]。
+/// `users` 表的读回行(id / username / email / email_verified / phone / created_at / updated_at),转 [`User`]。
 #[derive(sqlx::FromRow)]
 struct UserRow {
     id: Uuid,
@@ -37,6 +37,7 @@ struct UserRow {
     email_verified: bool,
     phone: Option<String>,
     created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 impl From<UserRow> for User {
@@ -48,6 +49,7 @@ impl From<UserRow> for User {
             email_verified: row.email_verified,
             phone: row.phone,
             created_at: row.created_at,
+            updated_at: row.updated_at,
         }
     }
 }
@@ -158,6 +160,7 @@ async fn insert_user(
             Users::EmailVerified,
             Users::Phone,
             Users::CreatedAt,
+            Users::UpdatedAt,
         ]))
         .build_sqlx(PostgresQueryBuilder);
     let row: UserRow = sqlx::query_as_with(AssertSqlSafe(users_sql), users_values)
@@ -237,11 +240,12 @@ async fn join_signup_tenant(
         tx,
         "tenant.member_added",
         tenant_id,
-        event_payload::member(
+        event_payload::member_added(
             tenant_id,
             user_id,
-            Some(membership.status),
-            Some(&membership.roles),
+            membership.status,
+            &membership.roles,
+            membership.added_at,
         ),
     )
     .await?;
@@ -271,6 +275,7 @@ struct UserHashRow {
     email_verified: bool,
     phone: Option<String>,
     created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
     password_hash: String,
 }
 
@@ -312,6 +317,7 @@ impl UserRepo for PgUserRepo {
             .column((Users::Table, Users::EmailVerified))
             .column((Users::Table, Users::Phone))
             .column((Users::Table, Users::CreatedAt))
+            .column((Users::Table, Users::UpdatedAt))
             .column((UserPassword::Table, UserPassword::PasswordHash))
             .from(Users::Table)
             .inner_join(
@@ -338,6 +344,7 @@ impl UserRepo for PgUserRepo {
                 email_verified: row.email_verified,
                 phone: row.phone,
                 created_at: row.created_at,
+                updated_at: row.updated_at,
             },
             password_hash: row.password_hash,
         }))
@@ -353,6 +360,7 @@ impl UserRepo for PgUserRepo {
                 Users::EmailVerified,
                 Users::Phone,
                 Users::CreatedAt,
+                Users::UpdatedAt,
             ])
             .from(Users::Table)
             .and_where(Expr::col(Users::Phone).eq(phone))
@@ -375,6 +383,7 @@ impl UserRepo for PgUserRepo {
                 Users::EmailVerified,
                 Users::Phone,
                 Users::CreatedAt,
+                Users::UpdatedAt,
             ])
             .from(Users::Table)
             .and_where(Expr::col(Users::Id).eq(id))
@@ -401,6 +410,7 @@ impl UserRepo for PgUserRepo {
                 Users::EmailVerified,
                 Users::Phone,
                 Users::CreatedAt,
+                Users::UpdatedAt,
             ])
             .from(Users::Table)
             .and_where(Expr::col(Users::Id).is_in(ids.iter().copied()))
@@ -445,6 +455,7 @@ impl UserRepo for PgUserRepo {
                 Users::EmailVerified,
                 Users::Phone,
                 Users::CreatedAt,
+                Users::UpdatedAt,
             ]))
             .build_sqlx(PostgresQueryBuilder);
         let row: UserRow = sqlx::query_as_with(AssertSqlSafe(sql), values)
@@ -707,9 +718,10 @@ impl UserRepo for PgUserRepo {
             SortDirection::Descending => Order::Desc,
         };
         // 排序主键表达式:字符串列(username/email)加 COLLATE "C" 强制字节序,与内存 str Ord parity
-        // (否则 PG 按列 collation 可能大小写混排漂移)。created_at 是时间戳,无 collation。
+        // (否则 PG 按列 collation 可能大小写混排漂移)。created_at / updated_at 是时间戳,无 collation。
         let sort_expr = match sort_by {
             UserSortBy::CreatedAt => Expr::col((Users::Table, Users::CreatedAt)),
+            UserSortBy::UpdatedAt => Expr::col((Users::Table, Users::UpdatedAt)),
             UserSortBy::Username => Expr::cust(r#""users"."username" COLLATE "C""#),
             UserSortBy::Email => Expr::cust(r#""users"."email" COLLATE "C""#),
         };
@@ -722,6 +734,7 @@ impl UserRepo for PgUserRepo {
             .column((Users::Table, Users::EmailVerified))
             .column((Users::Table, Users::Phone))
             .column((Users::Table, Users::CreatedAt))
+            .column((Users::Table, Users::UpdatedAt))
             // roles 列:相关子查询聚合成 text[](按名排序,parity with 内存)。只取平台角色
             // (user_roles 里迁移残留的租户作用域行不显示,同 user_has_role_subquery)。
             .expr_as(

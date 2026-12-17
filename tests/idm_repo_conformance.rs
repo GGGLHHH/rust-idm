@@ -14,6 +14,7 @@ use idm::{
 };
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
+use tokio::time::sleep;
 use uuid::Uuid;
 
 /// 契约唯一真相源。三个 repo 协作(user → session → role),内存与 PG 都调它。
@@ -3519,6 +3520,406 @@ mod idm_tenant_contract {
         assert!(matches!(deleted, Err(IdmError::NotFound)), "{deleted:?}");
     }
 
+    /// 等一小会儿,让前后两次写拿到严格递增的时间戳(内存时钟 / PG `now()` 都按墙钟走)。
+    async fn tick() {
+        sleep(Duration::milliseconds(10).unsigned_abs()).await;
+    }
+
+    /// 从列表里按 username 找行(断言 `UserListRow` 带出的时间)。
+    fn listed_row<'rows>(
+        listed: &'rows ListResult<UserListRow>,
+        username: &str,
+    ) -> &'rows UserListRow {
+        listed
+            .rows
+            .iter()
+            .find(|row| row.username == username)
+            .expect("列表里应有该用户")
+    }
+
+    /// `User::updated_at`:新建时 = `created_at`;改用户名 / 邮箱(`users` 行)后变大;改密码、改平台角色、
+    /// 加成员 / 记 last_used_at 都不动它。各读路径(find_by_id / find_by_identifier / find_by_ids / list)
+    /// 读出的值一致,`user.updated` 事件带的也是它。
+    pub(crate) async fn user_updated_at_tracks_users_row_writes(repos: Repos) {
+        let platform_role = repos
+            .roles
+            .upsert(
+                NewRole {
+                    name: "auditor",
+                    display_name: "审计",
+                    scope: RoleScope::Platform,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let alice = repos
+            .users
+            .create(
+                NewUser {
+                    username: "alice",
+                    email: Some("a@x.io"),
+                    password_hash: "h1",
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            alice.updated_at, alice.created_at,
+            "新建时 updated_at = created_at"
+        );
+        let found = repos.users.find_by_id(alice.id).await.unwrap();
+        assert_eq!(found.updated_at, alice.updated_at);
+        let with_hash = repos
+            .users
+            .find_by_identifier("alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(with_hash.user.updated_at, alice.updated_at);
+        let listed = repos
+            .users
+            .list(
+                &UserListFilter::default(),
+                UserSortBy::UpdatedAt,
+                SortDirection::Descending,
+                &ListPage::Offset {
+                    offset: 0,
+                    limit: 10,
+                    with_total: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(listed_row(&listed, "alice").updated_at, alice.updated_at);
+
+        // 改密码 / 改平台角色 / 加成员 + 记 last_used_at:都不是 users 行上的字段,updated_at 不动
+        tick().await;
+        repos.users.update_password(alice.id, "h2").await.unwrap();
+        repos
+            .roles
+            .set_roles(alice.id, &[platform_role], None)
+            .await
+            .unwrap();
+        let member = MemberKey {
+            tenant_id: DEFAULT_TENANT_ID,
+            user_id: alice.id,
+        };
+        repos.members.add(member, &[], None).await.unwrap();
+        repos.members.touch_last_used(member).await.unwrap();
+        assert_eq!(
+            repos.users.find_by_id(alice.id).await.unwrap().updated_at,
+            alice.updated_at,
+            "改密码 / 角色 / 成员关系不算改账号行"
+        );
+
+        // 改用户名 → 变大;返回值、各读路径、事件 payload 一致
+        repos.drain_outbox().await;
+        tick().await;
+        let renamed = repos
+            .users
+            .update(alice.id, "alice2", Some("a@x.io"), None)
+            .await
+            .unwrap();
+        assert!(
+            renamed.updated_at > alice.updated_at,
+            "改用户名后 updated_at 应变大: {} -> {}",
+            alice.updated_at,
+            renamed.updated_at
+        );
+        assert_eq!(renamed.created_at, alice.created_at, "created_at 不动");
+        assert_eq!(
+            repos.users.find_by_id(alice.id).await.unwrap().updated_at,
+            renamed.updated_at
+        );
+        let batch = repos.users.find_by_ids(&[alice.id]).await.unwrap();
+        assert_eq!(batch[0].updated_at, renamed.updated_at);
+        let events = repos.outbox.poll_unpublished(100).await.unwrap();
+        let updated_event = events
+            .iter()
+            .find(|row| row.event_type == "user.updated")
+            .expect("应有 user.updated");
+        assert_eq!(
+            updated_event.payload["updated_at"],
+            serde_json::to_value(renamed.updated_at).unwrap()
+        );
+
+        // 改邮箱 → 再变大(list 读出的也是新值)
+        tick().await;
+        let re_emailed = repos
+            .users
+            .update(alice.id, "alice2", Some("a2@x.io"), None)
+            .await
+            .unwrap();
+        assert!(
+            re_emailed.updated_at > renamed.updated_at,
+            "改邮箱后 updated_at 应变大"
+        );
+        let listed = repos
+            .users
+            .list(
+                &UserListFilter::default(),
+                UserSortBy::UpdatedAt,
+                SortDirection::Descending,
+                &ListPage::Offset {
+                    offset: 0,
+                    limit: 10,
+                    with_total: false,
+                },
+            )
+            .await
+            .unwrap();
+        let row = listed_row(&listed, "alice2");
+        assert_eq!(row.updated_at, re_emailed.updated_at);
+        assert_eq!(row.created_at, alice.created_at);
+
+        // 手机号账号补设初始密码:只写 user_password,updated_at 不动
+        let carol = repos
+            .users
+            .create_phone_user_with_membership(
+                NewPhoneUser {
+                    username: "carol",
+                    phone: "+8613800000009",
+                },
+                None,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(carol.updated_at, carol.created_at);
+        tick().await;
+        repos
+            .users
+            .set_initial_password(carol.id, "h")
+            .await
+            .unwrap();
+        assert_eq!(
+            repos.users.find_by_id(carol.id).await.unwrap().updated_at,
+            carol.updated_at,
+            "补设初始密码不算改账号行"
+        );
+    }
+
+    /// `UserSortBy::UpdatedAt`:按账号行修改时刻排,正反两个方向;和 `CreatedAt` 的顺序区分开。
+    pub(crate) async fn user_list_sorts_by_updated_at(repos: Repos) {
+        let mut ids: Vec<Uuid> = Vec::new();
+        for username in ["amy", "ben", "cat"] {
+            let user = repos
+                .users
+                .create(
+                    NewUser {
+                        username,
+                        email: None,
+                        password_hash: "h",
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+            ids.push(user.id);
+            tick().await;
+        }
+        // amy 最后被改 → updated_at 最大;ben、cat 保持建号时刻
+        repos
+            .users
+            .update(ids[0], "amy", Some("amy@x.io"), None)
+            .await
+            .unwrap();
+
+        let list = |sort_by: UserSortBy, direction: SortDirection| {
+            let users = &repos.users;
+            async move {
+                let listed = users
+                    .list(
+                        &UserListFilter::default(),
+                        sort_by,
+                        direction,
+                        &ListPage::Offset {
+                            offset: 0,
+                            limit: 10,
+                            with_total: true,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                let names: Vec<String> =
+                    listed.rows.iter().map(|row| row.username.clone()).collect();
+                (names, listed.total)
+            }
+        };
+        assert_eq!(
+            list(UserSortBy::UpdatedAt, SortDirection::Ascending).await,
+            (
+                vec!["ben".to_owned(), "cat".to_owned(), "amy".to_owned()],
+                Some(3)
+            )
+        );
+        assert_eq!(
+            list(UserSortBy::UpdatedAt, SortDirection::Descending).await,
+            (
+                vec!["amy".to_owned(), "cat".to_owned(), "ben".to_owned()],
+                Some(3)
+            )
+        );
+        // 同一批数据按 CreatedAt 仍是建号序(两个排序键确实不同)
+        assert_eq!(
+            list(UserSortBy::CreatedAt, SortDirection::Ascending).await,
+            (
+                vec!["amy".to_owned(), "ben".to_owned(), "cat".to_owned()],
+                Some(3)
+            )
+        );
+    }
+
+    /// 成员时间:`Membership.added_at` 在 add / get / list_by_tenant / memberships_for_user 读出一致,
+    /// 停用 / 改角色 / 记 last_used_at 都不动它;`last_used_at` 从 None 到 touch 后有值且不早于加入;
+    /// `tenant.member_added` 事件带 `added_at`;注册时加入(create_with_membership)同样有。
+    pub(crate) async fn membership_times_are_read_back(repos: Repos) {
+        let alice = repos
+            .users
+            .create(
+                NewUser {
+                    username: "alice",
+                    email: None,
+                    password_hash: "h",
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let role = repos
+            .roles
+            .upsert(
+                NewRole {
+                    name: "t_user",
+                    display_name: "成员",
+                    scope: RoleScope::Tenant,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let acme = repos
+            .tenants
+            .create(
+                NewTenant {
+                    slug: "acme",
+                    name: "Acme",
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let member = MemberKey {
+            tenant_id: acme.id,
+            user_id: alice.id,
+        };
+        repos.drain_outbox().await;
+        let added = repos.members.add(member, &[role], None).await.unwrap();
+        assert!(added.last_used_at.is_none());
+        assert!(added.added_at >= alice.created_at, "加入不早于建号");
+        let events = repos.outbox.poll_unpublished(100).await.unwrap();
+        let added_event = events
+            .iter()
+            .find(|row| row.event_type == "tenant.member_added")
+            .expect("应有 tenant.member_added");
+        assert_eq!(
+            added_event.payload["added_at"],
+            serde_json::to_value(added.added_at).unwrap()
+        );
+        repos.drain_outbox().await;
+
+        let got = repos.members.get(member).await.unwrap().unwrap();
+        assert_eq!(got.added_at, added.added_at);
+        assert!(got.last_used_at.is_none());
+        let page = repos
+            .members
+            .list_by_tenant(
+                acme.id,
+                &ListPage::Offset {
+                    offset: 0,
+                    limit: 10,
+                    with_total: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.rows[0].added_at, added.added_at);
+        assert!(page.rows[0].last_used_at.is_none());
+
+        // 停用 / 恢复、改角色、记 last_used_at:added_at 都不动
+        tick().await;
+        repos
+            .members
+            .set_status(member, MemberStatus::Inactive, None)
+            .await
+            .unwrap();
+        repos
+            .members
+            .set_status(member, MemberStatus::Active, None)
+            .await
+            .unwrap();
+        repos.members.set_roles(member, &[], None).await.unwrap();
+        repos.members.touch_last_used(member).await.unwrap();
+        let touched = repos.members.get(member).await.unwrap().unwrap();
+        assert_eq!(touched.added_at, added.added_at);
+        let last_used_at = touched.last_used_at.expect("touch 后应有 last_used_at");
+        assert!(last_used_at > added.added_at, "last_used_at 应晚于加入");
+        let effective = repos.members.memberships_for_user(alice.id).await.unwrap();
+        assert_eq!(effective[0].added_at, added.added_at);
+        assert_eq!(effective[0].last_used_at, Some(last_used_at));
+        let page = repos
+            .members
+            .list_by_tenant(
+                acme.id,
+                &ListPage::Cursor {
+                    after: None,
+                    limit: 10,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.rows[0].last_used_at, Some(last_used_at));
+
+        // 注册时加入:事件和读回都带 added_at
+        let bob = repos
+            .users
+            .create_with_membership(
+                NewUser {
+                    username: "bob",
+                    email: None,
+                    password_hash: "h",
+                },
+                acme.id,
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        let bob_membership = repos
+            .members
+            .get(MemberKey {
+                tenant_id: acme.id,
+                user_id: bob.id,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(bob_membership.added_at >= bob.created_at);
+        assert!(bob_membership.last_used_at.is_none());
+        let events = repos.outbox.poll_unpublished(100).await.unwrap();
+        let signup_event = events
+            .iter()
+            .find(|row| row.event_type == "tenant.member_added")
+            .expect("注册加入应发 tenant.member_added");
+        assert_eq!(
+            signup_event.payload["added_at"],
+            serde_json::to_value(bob_membership.added_at).unwrap()
+        );
+    }
+
     /// 同一批用例生成内存入口(默认 cargo test)和 PG 入口(pg-conformance)。
     macro_rules! both_backends {
         ($($case:ident),* $(,)?) => {
@@ -3566,6 +3967,9 @@ mod idm_tenant_contract {
         create_phone_user_with_membership_is_atomic,
         phone_is_reusable_after_soft_delete,
         set_initial_password_writes_only_once,
+        user_updated_at_tracks_users_row_writes,
+        user_list_sorts_by_updated_at,
+        membership_times_are_read_back,
     );
 }
 

@@ -92,6 +92,7 @@ fn compare_rows(
     let primary = match sort_by {
         UserSortBy::Username => apply_direction(left.username.cmp(&right.username), direction),
         UserSortBy::CreatedAt => apply_direction(left.created_at.cmp(&right.created_at), direction),
+        UserSortBy::UpdatedAt => apply_direction(left.updated_at.cmp(&right.updated_at), direction),
         UserSortBy::Email => {
             compare_nulls_last(left.email.as_deref(), right.email.as_deref(), direction)
         }
@@ -115,6 +116,8 @@ fn insert_user_row<T>(
         return Err(IdmError::Conflict(fields.taken.to_owned()));
     }
     let extra = precheck()?;
+    // 同一时刻填 created_at / updated_at(镜像 PG 两列默认值取同一个 now())。
+    let now = OffsetDateTime::now_utc();
     let row = UserRow {
         id: Uuid::now_v7(),
         username: fields.username.to_owned(),
@@ -122,7 +125,8 @@ fn insert_user_row<T>(
         email_verified: false,
         phone: fields.phone.map(str::to_owned),
         password_hash: fields.password_hash.map(str::to_owned),
-        created_at: OffsetDateTime::now_utc(),
+        created_at: now,
+        updated_at: now,
         deleted_at: None,
     };
     let user = row.to_user();
@@ -157,16 +161,18 @@ impl InMemoryUserRepo {
     fn add_signup_member(&self, tenant_id: Uuid, user_id: Uuid, role_ids: &[Uuid]) {
         let ids = in_memory_support::dedup_ids(role_ids);
         let names = in_memory_support::tenant_role_names(&self.roles, &ids);
+        let added_at = OffsetDateTime::now_utc();
         in_memory_support::lock(&self.tenants.members).push(MemberRecord {
             key: MemberKey { tenant_id, user_id },
             status: MemberStatus::Active,
             last_used_at: None,
+            added_at,
             role_ids: ids,
         });
         self.outbox.emit(
             "tenant.member_added",
             tenant_id,
-            event_payload::member(tenant_id, user_id, Some(MemberStatus::Active), Some(&names)),
+            event_payload::member_added(tenant_id, user_id, MemberStatus::Active, &names, added_at),
         );
     }
 
@@ -256,6 +262,7 @@ impl UserRepo for InMemoryUserRepo {
         row.username = username.to_owned();
         row.email = email.map(str::to_owned);
         row.email_verified = false;
+        row.updated_at = OffsetDateTime::now_utc(); // 镜像 users 表的 updated_at 触发器
         let user = row.to_user();
         self.outbox
             .emit("user.updated", user.id, event_payload::user_updated(&user));
@@ -268,7 +275,9 @@ impl UserRepo for InMemoryUserRepo {
             .get_mut(&id)
             .filter(|row| row.is_alive())
             .ok_or(IdmError::NotFound)?;
-        row.deleted_at = Some(OffsetDateTime::now_utc());
+        let now = OffsetDateTime::now_utc();
+        row.deleted_at = Some(now);
+        row.updated_at = now; // 镜像 users 表的 updated_at 触发器
         self.outbox
             .emit("user.deleted", id, json!({ "user_id": id }));
         Ok(())

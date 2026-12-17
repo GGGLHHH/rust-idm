@@ -100,11 +100,12 @@ impl MemberRepo for PgMemberRepo {
             &mut tx,
             "tenant.member_added",
             tenant_id,
-            event_payload::member(
+            event_payload::member_added(
                 tenant_id,
                 user_id,
-                Some(membership.status),
-                Some(&membership.roles),
+                membership.status,
+                &membership.roles,
+                membership.added_at,
             ),
         )
         .await?;
