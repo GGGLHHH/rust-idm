@@ -112,6 +112,28 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 
 ## 版本变更
 
+### 0.11.0(后台列表按时间排序要的时间字段;相对 0.10.x **破坏性**:`Membership::new` 多一个参数)
+
+升级要做的:没有新迁移(`users.updated_at` 和 `tenant_members.added_at` / `last_used_at` 0001 / 0004 起就有,
+`users.updated_at` 一直由触发器维护,这一版只是把它们读出来)。只用自带内存 / PG 仓储的不用改代码;自己构造 `Membership`
+(自己实现 `MemberRepo`)的补上 `added_at` 参数;自己实现 `UserRepo` 的,`list` 要支持新的排序键 `UpdatedAt`。
+
+| 变更 | 说明 |
+|---|---|
+| `User.updated_at` / `UserListRow.updated_at` | 新字段 `OffsetDateTime`:账号行最后一次被改的时刻 —— 用户名 / 邮箱 / 状态(软删)等 `users` 表上的字段;改密码、补设初始密码、改角色、改成员关系都不算。新建时 = `created_at`。两者都是 `#[non_exhaustive]`,不算破坏性;`User::new` 签名不变(`updated_at` 初始 = `created_at`),`UserListRow::new` 从 `User` 照搬 |
+| `UserSortBy::UpdatedAt` | 新变体(枚举是 `#[non_exhaustive]`):`UserRepo::list` 按 `updated_at` 排,并列按 id 兜底、cursor 分页按 id keyset,都同 `CreatedAt` |
+| `Membership.added_at` | 新字段 `OffsetDateTime`:加入该租户的时刻(`tenant_members.added_at`);停用 / 恢复、改角色、记 `last_used_at` 都不动它,移出后再加回算新的加入。`MemberRepo` 的 `add` / `get` / `list_by_tenant` / `memberships_for_user` 和 `AuthService::my_tenants` 都带上 |
+| `Membership::new(tenant, user_id, status, added_at)` | **破坏性**:多了第四个参数 `added_at`(原先三个参数) |
+| 事件 | `user.updated` 的 payload 多一个 `updated_at`(改完后的账号行修改时刻);`tenant.member_added` 的 payload 多一个 `added_at`(注册时加入的那条也带)。其余事件不变 |
+
+- 成员的 `last_used_at` 0.6.0 起就在 `Membership` 上(最近一次登录 / 切换进入该租户),这一版没变;它不进事件
+  (每次登录都变,`touch_last_used` 本就不发事件),要按它排序就读 `MemberRepo` / `my_tenants`。
+- 内存实现照 PG 触发器的语义维护 `updated_at`:`update` / `soft_delete` 刷新它,`update_password` / `set_initial_password` /
+  角色 / 成员写操作不动;新建时 `created_at` 和 `updated_at` 取同一时刻(同 PG 两列默认值取同一个 `now()`)。
+- 没给 `updated_at` 加索引:`CreatedAt` 排序也没有专门索引,后台用户列表的量级用不上;要加时另出迁移。
+- cursor 分页的游标是 id(`ListPage::Cursor { after }`),只在排序键和 id 同序时翻页连贯 —— `CreatedAt` 是(id 是 v7),
+  `UpdatedAt` 和 `Username` / `Email` 一样不是:按这几个键排序的列表请用 `ListPage::Offset`。
+
 ### 0.10.0(手机号登录;相对 0.9.x **破坏性**:`UserRepo` 加了三个必须实现的方法)
 
 升级要做的:把 `migrations/0005_user_phone.*` 拷进应用的 `migrations/idm` 跑;消费方的 `From<IdmError>` 给新变体
