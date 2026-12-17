@@ -120,7 +120,7 @@ pub(super) async fn resolve_role_names(
 macro_rules! membership_select {
     () => {
         r#"select t.id, t.slug, t.name, t.status, t.created_at, t.updated_at, t.deleted_at,
-       m.user_id, m.status as member_status, m.last_used_at,
+       m.user_id, m.status as member_status, m.last_used_at, m.added_at,
        array(select r.name from member_roles mr join roles r on r.id = mr.role_id
              where mr.tenant_id = m.tenant_id and mr.user_id = m.user_id
                and r.deleted_at is null and r.scope = 'tenant'
@@ -170,6 +170,7 @@ pub(super) struct MembershipRow {
     user_id: Uuid,
     member_status: String,
     last_used_at: Option<OffsetDateTime>,
+    added_at: OffsetDateTime,
     roles: Vec<String>,
 }
 
@@ -183,6 +184,7 @@ impl TryFrom<MembershipRow> for Membership {
             status: parse_closed_set("member_status", row.member_status)?,
             roles: row.roles,
             last_used_at: row.last_used_at,
+            added_at: row.added_at,
         })
     }
 }

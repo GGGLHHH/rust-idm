@@ -33,6 +33,8 @@ pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// 内存内部行:比 `User` 多 password_hash + deleted_at(DTO 不暴露)。
 /// `password_hash` 为 `None` = 没有密码(手机号注册、还没设初始密码;镜像 PG 没有 `user_password` 行)。
+/// `updated_at` 镜像 PG `users` 表的触发器:只有改这一行的写(`update` / `soft_delete`)才刷新它,
+/// 改密码(另一张表)、改角色、改成员关系不动它。
 pub(super) struct UserRow {
     pub(super) id: Uuid,
     pub(super) username: String,
@@ -41,6 +43,7 @@ pub(super) struct UserRow {
     pub(super) phone: Option<String>,
     pub(super) password_hash: Option<String>,
     pub(super) created_at: OffsetDateTime,
+    pub(super) updated_at: OffsetDateTime,
     pub(super) deleted_at: Option<OffsetDateTime>,
 }
 
@@ -53,6 +56,7 @@ impl UserRow {
             email_verified: self.email_verified,
             phone: self.phone.clone(),
             created_at: self.created_at,
+            updated_at: self.updated_at,
         }
     }
 
@@ -247,6 +251,7 @@ pub(super) struct MemberRecord {
     pub(super) key: MemberKey,
     pub(super) status: MemberStatus,
     pub(super) last_used_at: Option<OffsetDateTime>,
+    pub(super) added_at: OffsetDateTime,
     pub(super) role_ids: Vec<Uuid>,
 }
 

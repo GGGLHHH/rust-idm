@@ -65,11 +65,14 @@ pub struct User {
     pub phone: Option<String>,
     /// 建号时刻。
     pub created_at: OffsetDateTime,
+    /// 账号行最后一次被改的时刻 —— 用户名 / 邮箱 / 状态等 `users` 表上的字段;改密码、改角色不算。
+    /// 新建时等于 `created_at`(PG 由 `users` 表的触发器维护)。
+    pub updated_at: OffsetDateTime,
 }
 
 impl User {
-    /// 新账号:没有邮箱、未验证、没有手机号;按需再改公开字段(或接 [`Self::with_phone`])。
-    /// 给自己实现 [`UserRepo`] 的调用方用。
+    /// 新账号:没有邮箱、未验证、没有手机号,`updated_at` = `created_at`;按需再改公开字段
+    /// (或接 [`Self::with_phone`])。给自己实现 [`UserRepo`] 的调用方用。
     #[must_use]
     pub fn new(id: Uuid, username: String, created_at: OffsetDateTime) -> Self {
         Self {
@@ -79,6 +82,7 @@ impl User {
             email_verified: false,
             phone: None,
             created_at,
+            updated_at: created_at,
         }
     }
 
@@ -139,6 +143,8 @@ pub struct UserListRow {
     pub phone: Option<String>,
     /// 建号时刻。
     pub created_at: OffsetDateTime,
+    /// 账号行最后一次被改的时刻(同 [`User::updated_at`]:改密码、改角色不算)。
+    pub updated_at: OffsetDateTime,
     /// 存活的**平台**角色名(按名排序)。
     pub roles: Vec<String>,
 }
@@ -154,6 +160,7 @@ impl UserListRow {
             email_verified: user.email_verified,
             phone: user.phone,
             created_at: user.created_at,
+            updated_at: user.updated_at,
             roles,
         }
     }
@@ -185,6 +192,9 @@ pub struct UserListFilter {
 pub enum UserSortBy {
     /// 建号时刻。
     CreatedAt,
+    /// 账号行最后修改时刻([`User::updated_at`])。并列时按 id 兜底、cursor 分页按 id keyset,都同 `CreatedAt`;
+    /// 但 id 和 `updated_at` 不同序,按它排序的列表翻页请用 [`ListPage::Offset`]。
+    UpdatedAt,
     /// 用户名(字节序)。
     Username,
     /// 邮箱(字节序,没有邮箱的排最后)。
@@ -482,5 +492,34 @@ impl<T: UserRepo + ?Sized> UserRepo for Box<T> {
         password_hash: &str,
     ) -> Result<(), IdmError> {
         (**self).set_initial_password(user_id, password_hash).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use time::OffsetDateTime;
+    use uuid::Uuid;
+
+    use super::{User, UserListRow};
+
+    #[test]
+    fn new_user_starts_with_updated_at_equal_to_created_at() {
+        let created_at = OffsetDateTime::now_utc();
+        let user = User::new(Uuid::from_u128(1), "alice".to_owned(), created_at)
+            .with_phone("+8613800000000".to_owned());
+        assert_eq!(
+            user.updated_at, created_at,
+            "新账号 updated_at = created_at"
+        );
+
+        let mut edited = user;
+        edited.updated_at = created_at + time::Duration::seconds(5);
+        let row = UserListRow::new(edited, vec!["admin".to_owned()]);
+        assert_eq!(row.created_at, created_at);
+        assert_eq!(
+            row.updated_at,
+            created_at + time::Duration::seconds(5),
+            "列表行照搬 updated_at"
+        );
     }
 }

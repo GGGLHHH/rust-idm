@@ -15,6 +15,7 @@ pub(crate) enum Users {
     CreatedAt,
     CreatedBy,
     UpdatedBy,
+    UpdatedAt,
     DeletedAt,
 }
 

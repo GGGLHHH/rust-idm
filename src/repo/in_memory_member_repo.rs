@@ -56,6 +56,7 @@ impl InMemoryMemberRepo {
             status: record.status,
             roles: in_memory_support::tenant_role_names(&self.roles, &record.role_ids),
             last_used_at: record.last_used_at,
+            added_at: record.added_at,
         }
     }
 
@@ -115,6 +116,7 @@ impl MemberRepo for InMemoryMemberRepo {
             key: member,
             status: MemberStatus::Active,
             last_used_at: None,
+            added_at: OffsetDateTime::now_utc(),
             role_ids: in_memory_support::dedup_ids(role_ids),
         };
         let added = self.to_membership(tenant, &record);
@@ -122,11 +124,12 @@ impl MemberRepo for InMemoryMemberRepo {
         self.outbox.emit(
             "tenant.member_added",
             member.tenant_id,
-            event_payload::member(
+            event_payload::member_added(
                 member.tenant_id,
                 member.user_id,
-                Some(added.status),
-                Some(&added.roles),
+                added.status,
+                &added.roles,
+                added.added_at,
             ),
         );
         Ok(added)

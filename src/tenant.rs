@@ -254,21 +254,30 @@ pub struct Membership {
     pub roles: Vec<String>,
     /// 最近一次进入该租户(登录 / 切换)的时刻;登录默认进最近的那个。从没进过 = `None`。
     pub last_used_at: Option<OffsetDateTime>,
+    /// 加入该租户(成为成员)的时刻(`tenant_members.added_at`)。停用 / 恢复、改角色都不动它;
+    /// 移出后再加回来算新的一次加入。
+    pub added_at: OffsetDateTime,
 }
 
 impl Membership {
-    /// 成员关系:没有角色、从没进入过;按需再改 `roles` / `last_used_at`。给自己实现
-    /// [`MemberRepo`] 的调用方用。
+    /// 成员关系:`added_at` 时加入、没有角色、从没进入过;按需再改 `roles` / `last_used_at`。
+    /// 给自己实现 [`MemberRepo`] 的调用方用。
     ///
     /// [`MemberRepo`]: crate::MemberRepo
     #[must_use]
-    pub fn new(tenant: Tenant, user_id: Uuid, status: MemberStatus) -> Self {
+    pub fn new(
+        tenant: Tenant,
+        user_id: Uuid,
+        status: MemberStatus,
+        added_at: OffsetDateTime,
+    ) -> Self {
         Self {
             tenant,
             user_id,
             status,
             roles: Vec::new(),
             last_used_at: None,
+            added_at,
         }
     }
 
@@ -346,7 +355,9 @@ mod tests {
         assert_eq!(tenant.deleted_at, None);
 
         let user_id = Uuid::from_u128(8);
-        let mut membership = Membership::new(tenant, user_id, MemberStatus::Active);
+        let mut membership = Membership::new(tenant, user_id, MemberStatus::Active, now);
+        assert_eq!(membership.added_at, now);
+        assert_eq!(membership.last_used_at, None, "新成员从没进入过");
         assert_eq!(
             membership.key(),
             MemberKey {
