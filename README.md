@@ -57,7 +57,8 @@ let who = auth.authenticate_token(&access_token)?;           // -> AuthUser { id
 
 ## 服务方法
 
-`AuthService`:`register` · `login` · `login_with` · `login_with_verified_phone` · `register_with_verified_phone` · `refresh` ·
+`AuthService`:`register` · `login` · `login_with` · `login_with_verified_phone` · `register_with_verified_phone` ·
+`login_with_verified_email` · `bind_verified_email` · `reset_password_with_verified_email` · `bind_verified_phone` · `reset_password_with_verified_phone` · `account_security` · `rename_quick_account` · `refresh` ·
 `switch_tenant` · `my_tenants` · `logout` · `logout_all` · `me` · `update_me` · `delete_me` · `change_password` · `set_initial_password` ·
 `authenticate_token`。参数是领域的 `*Input` 结构(部分写方法另带 `by: Option<&str>` 做审计),
 返回领域数据(`AuthOutcome` / `UserView` / `AuthUser`);路由、httponly cookie、`{code, error}` 响应格式归消费方。
@@ -71,6 +72,21 @@ let who = auth.authenticate_token(&access_token)?;           // -> AuthUser { id
 - `set_initial_password(user_id, password)`:给还没有密码的账号设第一份密码(之后可用用户名 + 密码登录);已有密码 → `Conflict`。
 - 没有密码的账号:`login` 返回 `InvalidCredentials`;`change_password` / `delete_me` 的密码确认返回 `Unauthorized`(没有可验的密码),
   要先 `set_initial_password`。
+
+**已验证的邮箱(0.12.0 起)**:同样不发邮件、不存验证码,**调用方必须已经验证过邮箱的所有权**。邮箱去首尾空白、转小写,
+不像邮箱 → `IdmError::InvalidInput`。只认 `email_verified = true` 的邮箱;没验证的(注册、`update_me` 填的)认不出人。
+
+- `bind_verified_email(user_id, email, by)`:绑定或换绑,标记已验证;已被别的存活账号占用(不论验证没有)→ `Conflict`。
+- `login_with_verified_email(email)`:没有账号绑定它 → `NotFound`(不自动注册)。
+- `reset_password_with_verified_email(email, new_password)`:换密码(原来没有的就是设上)、撤销全部会话、登录。
+- `update_me`:邮箱没换时保留 `email_verified`(以前一律重置)。
+
+**一键生成的账号(0.12.0 起)**:`RegisterInput { quick_signup: true, .. }` 表示用户名和密码都是消费方替用户随机生成的。
+
+- `account_security(user_id)`:密码是哪来的(`PasswordOrigin`:没有 / 自动生成 / 自己设的)、是不是一键生成的、改过几次用户名。
+- `set_initial_password`:自动生成的密码可以直接换成自己的,不用先验;已经是自己设的 → `Conflict`。
+- `rename_quick_account(user_id, username, max_changes, by)`:改用户名,上限由消费方给;用完 / 不是一键生成的 → `Forbidden`。
+  `update_me` 不看这个上限,要限制的消费方自己挡。
 
 ## 多租户与 token(0.6.0 起)
 
@@ -111,6 +127,26 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 已发出的 access token 在过期前仍有效(成员被移出 / 租户停用的最长生效延迟 = access TTL);refresh 立即失败。
 
 ## 版本变更
+
+### 0.12.0(已验证的邮箱、绑定手机号、一键生成的账号;相对 0.11.x **破坏性**:`UserRepo` 加了五个必须实现的方法)
+
+升级要做的:把 `migrations/0006_quick_signup.*` 拷进应用的 `migrations/idm` 跑。只用自带内存 / PG 仓储、用
+`..Default::default()` 构造输入的不用改代码;自己实现 `UserRepo` 的,按下表补方法。
+
+| 变更 | 说明 |
+|---|---|
+| `AuthService::login_with_verified_email` / `bind_verified_email` / `reset_password_with_verified_email` | 新方法,见「服务方法」 |
+| `AuthService::bind_verified_phone` / `reset_password_with_verified_phone` | 新方法:已有账号绑定 / 更换已验证的手机号;忘了密码用它重设(不注册账号) |
+| `AuthService::account_security` / `rename_quick_account` | 新方法,见「服务方法」 |
+| `AuthService::set_initial_password` | 自动生成的密码也能直接换(以前有密码一律 `Conflict`) |
+| `update_me` | 邮箱没换时保留 `email_verified`(以前一律重置) |
+| `RegisterInput.quick_signup` / `NewUser.quick_signup` | 新字段,默认 `false` |
+| `LoginInput.phone` | 新字段(默认 `None`):消费方认出 `identifier` 是手机号时给规整好的 E.164,`login` / `login_with` 先按手机号验密,对不上再当用户名 / 邮箱 |
+| `UserRepo::find_by_identifier` | 用户名和别人的邮箱撞了时给邮箱的主人(以前给哪个不一定) |
+| `UserRepo::find_by_verified_email` / `set_verified_email` / `set_phone` / `account_security` / `rename_quick_account` | 新方法(**必须实现**) |
+| `AccountSecurity` / `PasswordOrigin` | 新类型 |
+| 事件 | `user.updated` 的 payload 多 `phone` 和 `created_at` |
+| 迁移 `0006_quick_signup` | `users` 加 `quick_signup`、`username_changes`,`user_password` 加 `generated`;老账号一律当自己设的密码 |
 
 ### 0.11.0(后台列表按时间排序要的时间字段;相对 0.10.x **破坏性**:`Membership::new` 多一个参数)
 
