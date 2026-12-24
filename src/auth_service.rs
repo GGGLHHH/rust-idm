@@ -29,7 +29,8 @@ use crate::login_candidates::{LoginCandidates, LoginEntry};
 use crate::password_hasher::{Argon2Hasher, PasswordHasher};
 use crate::refresh_token::{self, RefreshToken};
 use crate::repo::{
-    MemberRepo, NewPhoneUser, NewUser, RoleRepo, Session, SessionRepo, User, UserRepo,
+    AccountSecurity, MemberRepo, NewPhoneUser, NewUser, PasswordOrigin, RoleRepo, Session,
+    SessionRepo, User, UserRepo,
 };
 use crate::tenant::{DEFAULT_TENANT_ID, MemberKey, Membership, RoleScope};
 use crate::token::{TokenClaims, TokenSigner, TokenVerifier};
@@ -116,6 +117,7 @@ where
             username: &username,
             email: email.as_deref(),
             password_hash: &password_hash,
+            quick_signup: input.quick_signup,
         };
         let user = match self.signup_tenant {
             Some(tenant_id) => {
@@ -190,27 +192,178 @@ where
         self.issue_session(&user, tenant.as_ref(), by).await
     }
 
-    /// 给**还没有密码**的账号(手机号注册的)设第一份密码:hash → 写入。之后可以用用户名 + 密码登录。
-    /// 不撤销现有会话(不是改密)。已有密码的要走 [`Self::change_password`](先验旧密码)。
+    /// 用**已验证的**邮箱登录(不用密码):查绑定了它的存活账号 → 像 [`Self::login`] 一样进入租户并发会话。
+    ///
+    /// **调用方必须已经验证过邮箱的所有权**(邮件验证码等):本方法不校验所有权。去首尾空白、转小写后查。
+    ///
+    /// # Errors
+    ///
+    /// 邮箱格式不对 → `InvalidInput`;没有账号绑定它(填了但没验证的不算)→ `NotFound`;仓储失败 → `Internal`。
+    pub async fn login_with_verified_email(&self, email: &str) -> Result<AuthOutcome, IdmError> {
+        let user = self.verified_email_user(email).await?;
+        let tenant = self.enter_default_tenant(user.id).await?;
+        self.issue_session(&user, tenant.as_ref(), None).await
+    }
+
+    /// 给账号绑定**已验证的**邮箱(没有就设上,有就换掉),之后能用它登录、重设密码。`by` = 审计主体。
+    ///
+    /// **调用方必须已经验证过邮箱的所有权**(同 [`Self::login_with_verified_email`])。
+    ///
+    /// # Errors
+    ///
+    /// 邮箱格式不对 → `InvalidInput`;已被别的存活账号占用 → `Conflict`;账号不存在 / 已软删 → `NotFound`。
+    pub async fn bind_verified_email(
+        &self,
+        user_id: Uuid,
+        email: &str,
+        by: Option<&str>,
+    ) -> Result<UserView, IdmError> {
+        let email = email_address(email)?;
+        let user = self.users.set_verified_email(user_id, &email, by).await?;
+        let roles = self.roles.roles_for_user(user_id).await?;
+        Ok(UserView::new(&user, roles))
+    }
+
+    /// 忘了密码:用**已验证的**邮箱换一份新密码(原来没有密码的就是设上)→ 撤销这个账号的全部会话 →
+    /// 像 [`Self::login_with_verified_email`] 一样登录。
+    ///
+    /// **调用方必须已经验证过邮箱的所有权**(同上)。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::login_with_verified_email`];哈希失败 → `Internal`。
+    pub async fn reset_password_with_verified_email(
+        &self,
+        email: &str,
+        new_password: String,
+    ) -> Result<AuthOutcome, IdmError> {
+        let user = self.verified_email_user(email).await?;
+        self.replace_password(user, new_password).await
+    }
+
+    /// 给账号绑定**已验证的**手机号(没有就设上,有就换掉),之后能用它登录、重设密码。`by` = 审计主体。
+    ///
+    /// **调用方必须已经验证过手机号的所有权**(同 [`Self::login_with_verified_phone`])。
+    ///
+    /// # Errors
+    ///
+    /// 手机号不是 E.164 → `InvalidInput`;已被别的存活账号占用 → `Conflict`;账号不存在 / 已软删 → `NotFound`。
+    pub async fn bind_verified_phone(
+        &self,
+        user_id: Uuid,
+        phone: &str,
+        by: Option<&str>,
+    ) -> Result<UserView, IdmError> {
+        let phone = e164_phone(phone)?;
+        let user = self.users.set_phone(user_id, phone, by).await?;
+        let roles = self.roles.roles_for_user(user_id).await?;
+        Ok(UserView::new(&user, roles))
+    }
+
+    /// 忘了密码,用**已验证的**手机号换:同 [`Self::reset_password_with_verified_email`]。没有账号时不注册。
+    ///
+    /// # Errors
+    ///
+    /// 同 [`Self::login_with_verified_phone`];哈希失败 → `Internal`。
+    pub async fn reset_password_with_verified_phone(
+        &self,
+        phone: &str,
+        new_password: String,
+    ) -> Result<AuthOutcome, IdmError> {
+        let phone = e164_phone(phone)?;
+        let user = self
+            .users
+            .find_by_phone(phone)
+            .await?
+            .ok_or(IdmError::NotFound)?;
+        self.replace_password(user, new_password).await
+    }
+
+    /// 已经证明了是本人:换密码(原来没有的就是设上)→ 撤销全部会话 → 登录。
+    async fn replace_password(
+        &self,
+        user: User,
+        new_password: String,
+    ) -> Result<AuthOutcome, IdmError> {
+        let password_hash = self.hash_password(new_password).await?;
+        if self.users.password_hash(user.id).await?.is_some() {
+            self.users.update_password(user.id, &password_hash).await?;
+        } else {
+            self.users
+                .set_initial_password(user.id, &password_hash)
+                .await?;
+        }
+        self.sessions.revoke_all(user.id, None).await?;
+        let tenant = self.enter_default_tenant(user.id).await?;
+        self.issue_session(&user, tenant.as_ref(), None).await
+    }
+
+    /// 绑定了这个邮箱(已验证)的存活账号;没有 → `NotFound`。
+    async fn verified_email_user(&self, email: &str) -> Result<User, IdmError> {
+        let email = email_address(email)?;
+        self.users
+            .find_by_verified_email(&email)
+            .await?
+            .ok_or(IdmError::NotFound)
+    }
+
+    /// 给**还没有自己的密码**的账号设密码:手机号注册的没有密码,一键注册的是自动生成的(换掉,不用先验)。
+    /// hash → 写入,之后可以用用户名 + 密码登录。不撤销现有会话:换掉自动生成的密码后要不要踢掉其他设备由消费方定
+    /// ([`Self::logout_all`])。已有自己设的密码的要走 [`Self::change_password`](先验旧密码)。
     ///
     /// `user_id` = 调用方已认证的当前身份(消费方从 access token 取)。
     ///
     /// # Errors
     ///
-    /// 已有密码 → `Conflict`;账号不存在 / 已软删 → `NotFound`;仓储 / 哈希失败 → `Internal`。
+    /// 已有自己设的密码 → `Conflict`;账号不存在 / 已软删 → `NotFound`;仓储 / 哈希失败 → `Internal`。
     pub async fn set_initial_password(
         &self,
         user_id: Uuid,
         password: String,
     ) -> Result<(), IdmError> {
-        // 先查一次:已有密码就不白算 argon2(仓储写入时仍原子地再判一次,并发设置只有一个成功)。
-        if self.users.password_hash(user_id).await?.is_some() {
+        // 先查一次:已有自己的密码就不白算 argon2(仓储写入时仍原子地再判一次,并发设置只有一个成功)。
+        if self.users.account_security(user_id).await?.password == PasswordOrigin::Chosen {
             return Err(IdmError::Conflict(PASSWORD_ALREADY_SET.to_owned()));
         }
         let password_hash = self.hash_password(password).await?;
         self.users
             .set_initial_password(user_id, &password_hash)
             .await
+    }
+
+    /// 账号的安全状况:密码是哪来的(没有 / 自动生成 / 自己设的)、是不是一键生成的、改过几次用户名。
+    ///
+    /// # Errors
+    ///
+    /// 账号不存在 / 已软删 → `NotFound`;仓储失败 → `Internal`。
+    pub async fn account_security(&self, user_id: Uuid) -> Result<AccountSecurity, IdmError> {
+        self.users.account_security(user_id).await
+    }
+
+    /// 一键生成的账号改用户名,最多 `max_changes` 次;和现在的一样就什么都不改、不算次数。`by` = 审计主体。
+    ///
+    /// # Errors
+    ///
+    /// 不是一键生成的 / 次数用完 → `Forbidden`;用户名已占用 → `Conflict`;账号不存在 / 已软删 → `NotFound`;
+    /// 仓储失败 → `Internal`。
+    pub async fn rename_quick_account(
+        &self,
+        user_id: Uuid,
+        username: &str,
+        max_changes: u32,
+        by: Option<&str>,
+    ) -> Result<UserView, IdmError> {
+        let username = normalize_identifier(username);
+        let current = self.users.find_by_id(user_id).await?;
+        let user = if current.username == username {
+            current
+        } else {
+            self.users
+                .rename_quick_account(user_id, &username, max_changes, by)
+                .await?
+        };
+        let roles = self.roles.roles_for_user(user_id).await?;
+        Ok(UserView::new(&user, roles))
     }
 
     /// 登录,但**进哪里由消费方挑**(如后台登录:挑第一个有后台权限的租户,没有再看平台权限)。
@@ -380,8 +533,8 @@ where
         self.sessions.revoke_all(user_id, None).await
     }
 
-    /// 改资料(PUT /me,**全量替换**):username 必填,email 给值 = 设 / 给空 = 清空。替换 email 会重置
-    /// email_verified。`by` = 审计主体(updated_by)。
+    /// 改资料(PUT /me,**全量替换**):username 必填,email 给值 = 设 / 给空 = 清空。邮箱换了会重置
+    /// email_verified(没换则保留)。`by` = 审计主体(updated_by)。
     ///
     /// # Errors
     ///
@@ -475,8 +628,16 @@ where
         )))
     }
 
-    /// 查用户(identifier = username 或 email)→ 验密。失败原因只供审计(见 [`CredentialFailure`])。
+    /// 查用户(identifier = username 或 email;给了 `phone` 先认手机号)→ 验密。失败原因只供审计(见 [`CredentialFailure`])。
     async fn check_credentials(&self, input: LoginInput) -> Result<User, IdmError> {
+        // 手机号在前:有人把别人的号码起成用户名,也挡不住号码的主人登录。对不上再当用户名试。
+        if let Some(phone) = &input.phone
+            && let Some(user) = self.users.find_by_phone(phone).await?
+            && let Some(hash) = self.users.password_hash(user.id).await?
+            && self.verify_password(input.password.clone(), hash).await?
+        {
+            return Ok(user);
+        }
         let identifier = normalize_identifier(&input.identifier);
         let Some(found) = self.users.find_by_identifier(&identifier).await? else {
             return Err(IdmError::InvalidCredentials(CredentialFailure::UnknownUser));
@@ -761,6 +922,25 @@ where
 /// 标识符归一:去空白 + 转小写(配合 username / email 存活唯一索引,避免大小写绕过唯一)。
 fn normalize_identifier(identifier: &str) -> String {
     identifier.trim().to_lowercase()
+}
+
+/// 归一并粗查邮箱:去首尾空白、转小写后须是 `本地部分@域名`(各不为空、只有一个 `@`、没有空白、不超过 320 字节)。
+/// 完整的格式校验在消费方的边界;这里只挡住明显不是邮箱的键。不合法 → `InvalidInput`。
+fn email_address(email: &str) -> Result<String, IdmError> {
+    const MAX_BYTES: usize = 320;
+    let email = normalize_identifier(email);
+    let valid = email.len() <= MAX_BYTES
+        && !email.contains(char::is_whitespace)
+        && email.split_once('@').is_some_and(|(local, domain)| {
+            !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+        });
+    if valid {
+        Ok(email)
+    } else {
+        Err(IdmError::InvalidInput(
+            "Email must look like name@example.com".to_owned(),
+        ))
+    }
 }
 
 /// 校验 E.164 手机号:去首尾空白后须是 `+` 加 8~15 位 ASCII 数字(`users.phone` 唯一索引的键,格式不统一

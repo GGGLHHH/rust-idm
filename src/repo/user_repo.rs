@@ -23,6 +23,8 @@ pub struct NewUser<'fields> {
     pub email: Option<&'fields str>,
     /// 密码的 PHC 串(已哈希)。
     pub password_hash: &'fields str,
+    /// 一键生成的账号:用户名和密码都是替用户随机生成的。
+    pub quick_signup: bool,
 }
 
 /// 手写 `Debug`:密码 hash 不进日志。
@@ -31,6 +33,7 @@ impl fmt::Debug for NewUser<'_> {
         f.debug_struct("NewUser")
             .field("username", &self.username)
             .field("email", &self.email)
+            .field("quick_signup", &self.quick_signup)
             .finish_non_exhaustive()
     }
 }
@@ -92,6 +95,42 @@ impl User {
         Self {
             phone: Some(phone),
             ..self
+        }
+    }
+}
+
+/// 账号现在的密码是哪来的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PasswordOrigin {
+    /// 没有密码(手机号注册、还没设)。
+    Missing,
+    /// 一键注册时替用户随机生成的,还没换过。
+    Generated,
+    /// 自己设的(管理员重置的也算)。
+    Chosen,
+}
+
+/// 账号的安全状况([`UserRepo::account_security`])。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AccountSecurity {
+    /// 现在的密码是哪来的。
+    pub password: PasswordOrigin,
+    /// 一键生成的账号。
+    pub quick_signup: bool,
+    /// 一键生成的账号经 [`UserRepo::rename_quick_account`] 改过几次用户名。
+    pub username_changes: u32,
+}
+
+impl AccountSecurity {
+    /// 组装(给自己实现 [`UserRepo`] 的调用方用)。
+    #[must_use]
+    pub fn new(password: PasswordOrigin, quick_signup: bool, username_changes: u32) -> Self {
+        Self {
+            password,
+            quick_signup,
+            username_changes,
         }
     }
 }
@@ -212,6 +251,7 @@ pub trait UserRepo: Send + Sync {
     async fn create(&self, user: NewUser<'_>, by: Option<&str>) -> Result<User, IdmError>;
 
     /// 按 identifier(username 或 email)查存活用户 + 密码 hash(登录用)。
+    /// 一个人的用户名恰好是另一个人的邮箱时给邮箱的主人:不能靠起名挡住别人用邮箱登录。
     /// 不存在 → `None`(防枚举,由 service 统一成 401)。
     async fn find_by_identifier(&self, identifier: &str) -> Result<Option<UserWithHash>, IdmError>;
 
@@ -223,7 +263,7 @@ pub trait UserRepo: Send + Sync {
     async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<User>, IdmError>;
 
     /// **全量更新** username / email(PUT 语义:都替换;`email = None` 即清空)。
-    /// 替换 email 会把 email_verified 置 false。冲突 → `Conflict`;已软删 → `NotFound`。
+    /// 邮箱换了(或清空)会把 email_verified 置 false;和原来一样则保留验证状态。冲突 → `Conflict`;已软删 → `NotFound`。
     async fn update(
         &self,
         id: Uuid,
@@ -235,7 +275,7 @@ pub trait UserRepo: Send + Sync {
     /// 软删用户(注销)。已删 / 不存在 → `NotFound`。
     async fn soft_delete(&self, id: Uuid, by: Option<&str>) -> Result<(), IdmError>;
 
-    /// 更新密码 hash(改密)。
+    /// 更新密码 hash(改密);之后就不再是自动生成的密码。
     async fn update_password(&self, user_id: Uuid, password_hash: &str) -> Result<(), IdmError>;
 
     /// 取存活用户的密码 hash(改密 / 删号验密用)。
@@ -278,6 +318,24 @@ pub trait UserRepo: Send + Sync {
     /// **不做所有权校验**:手机号是否属于调用者由消费方(短信验证码等)先确认。
     async fn find_by_phone(&self, phone: &str) -> Result<Option<User>, IdmError>;
 
+    /// 按**已验证的**邮箱(小写,调用方已归一)查存活用户,没有密码的账号也查得到。
+    /// 不存在 / 已软删 / 邮箱还没验证 → `None`(没验证的邮箱谁都能填,不能拿来认人)。
+    async fn find_by_verified_email(&self, email: &str) -> Result<Option<User>, IdmError>;
+
+    /// 把存活用户的邮箱设成 `email` 并标记为已验证(别的列不动),发 `user.updated`。
+    /// 邮箱已被别的存活用户占用(不论验证没有)→ `Conflict`;不存在 / 已软删 → `NotFound`。
+    /// **不做所有权校验**:邮箱是否属于调用者由消费方(邮件验证码等)先确认。
+    async fn set_verified_email(
+        &self,
+        id: Uuid,
+        email: &str,
+        by: Option<&str>,
+    ) -> Result<User, IdmError>;
+
+    /// 把存活用户的手机号设成 `phone`(E.164,别的列不动),发 `user.updated`。
+    /// 号码已被别的存活用户占用 → `Conflict`;不存在 / 已软删 → `NotFound`。**不做所有权校验**(同 [`Self::find_by_phone`])。
+    async fn set_phone(&self, id: Uuid, phone: &str, by: Option<&str>) -> Result<User, IdmError>;
+
     /// **手机号注册的原子单元**(一个事务:users +(租户可加入时)tenant_members + member_roles),**不建密码**
     /// (没有 `user_password` 行:`find_by_identifier` / `password_hash` 查不到它的密码,之后经
     /// [`Self::set_initial_password`] 补设)。`tenant_id` 为 `Some` 且该租户存活、active → 把账号加为 active 成员、
@@ -293,14 +351,28 @@ pub trait UserRepo: Send + Sync {
         by: Option<&str>,
     ) -> Result<User, IdmError>;
 
-    /// 给**还没有密码**的存活用户写入第一份密码 hash(手机号注册后补设密码)。不发事件(同 `update_password`)。
-    /// 已有密码 → `Conflict`(改密走 `update_password`,要先验旧密码);不存在 / 已软删 → `NotFound`。
+    /// 给**还没有自己的密码**的存活用户写入密码 hash:没有密码的(手机号注册)补上,自动生成的(一键注册)换掉。
+    /// 不发事件(同 `update_password`)。已有自己设的密码 → `Conflict`(改密走 `update_password`,要先验旧密码);不存在 / 已软删 → `NotFound`。
     /// 并发设置只有一个成功,其余 `Conflict`。
     async fn set_initial_password(
         &self,
         user_id: Uuid,
         password_hash: &str,
     ) -> Result<(), IdmError>;
+
+    /// 存活用户的安全状况(密码是哪来的、是不是一键生成的、改过几次用户名)。不存在 / 已软删 → `NotFound`。
+    async fn account_security(&self, id: Uuid) -> Result<AccountSecurity, IdmError>;
+
+    /// 给一键生成的存活用户改用户名(别的列不动),改名次数 +1,发 `user.updated`;判断和改动是原子的。
+    /// 不是一键生成的 / 已经改满 `max_changes` 次 → `Forbidden`;用户名已被别的存活用户占用 → `Conflict`;
+    /// 不存在 / 已软删 → `NotFound`。
+    async fn rename_quick_account(
+        &self,
+        id: Uuid,
+        username: &str,
+        max_changes: u32,
+        by: Option<&str>,
+    ) -> Result<User, IdmError>;
 }
 
 /// 转发实现:`Arc<dyn UserRepo>` / `Arc<具体仓储>` 也是 `UserRepo`(下游运行时二选一实现时用)。
@@ -378,6 +450,23 @@ impl<T: UserRepo + ?Sized> UserRepo for Arc<T> {
         (**self).find_by_phone(phone).await
     }
 
+    async fn find_by_verified_email(&self, email: &str) -> Result<Option<User>, IdmError> {
+        (**self).find_by_verified_email(email).await
+    }
+
+    async fn set_verified_email(
+        &self,
+        id: Uuid,
+        email: &str,
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        (**self).set_verified_email(id, email, by).await
+    }
+
+    async fn set_phone(&self, id: Uuid, phone: &str, by: Option<&str>) -> Result<User, IdmError> {
+        (**self).set_phone(id, phone, by).await
+    }
+
     async fn create_phone_user_with_membership(
         &self,
         user: NewPhoneUser<'_>,
@@ -396,6 +485,22 @@ impl<T: UserRepo + ?Sized> UserRepo for Arc<T> {
         password_hash: &str,
     ) -> Result<(), IdmError> {
         (**self).set_initial_password(user_id, password_hash).await
+    }
+
+    async fn account_security(&self, id: Uuid) -> Result<AccountSecurity, IdmError> {
+        (**self).account_security(id).await
+    }
+
+    async fn rename_quick_account(
+        &self,
+        id: Uuid,
+        username: &str,
+        max_changes: u32,
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        (**self)
+            .rename_quick_account(id, username, max_changes, by)
+            .await
     }
 }
 
@@ -474,6 +579,23 @@ impl<T: UserRepo + ?Sized> UserRepo for Box<T> {
         (**self).find_by_phone(phone).await
     }
 
+    async fn find_by_verified_email(&self, email: &str) -> Result<Option<User>, IdmError> {
+        (**self).find_by_verified_email(email).await
+    }
+
+    async fn set_verified_email(
+        &self,
+        id: Uuid,
+        email: &str,
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        (**self).set_verified_email(id, email, by).await
+    }
+
+    async fn set_phone(&self, id: Uuid, phone: &str, by: Option<&str>) -> Result<User, IdmError> {
+        (**self).set_phone(id, phone, by).await
+    }
+
     async fn create_phone_user_with_membership(
         &self,
         user: NewPhoneUser<'_>,
@@ -492,6 +614,22 @@ impl<T: UserRepo + ?Sized> UserRepo for Box<T> {
         password_hash: &str,
     ) -> Result<(), IdmError> {
         (**self).set_initial_password(user_id, password_hash).await
+    }
+
+    async fn account_security(&self, id: Uuid) -> Result<AccountSecurity, IdmError> {
+        (**self).account_security(id).await
+    }
+
+    async fn rename_quick_account(
+        &self,
+        id: Uuid,
+        username: &str,
+        max_changes: u32,
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        (**self)
+            .rename_quick_account(id, username, max_changes, by)
+            .await
     }
 }
 

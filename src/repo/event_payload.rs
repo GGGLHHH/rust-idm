@@ -20,13 +20,16 @@ pub(crate) fn user_created(user: &User, roles: &[String]) -> Value {
     })
 }
 
-/// `user.updated` 事件 payload(`updated_at` = 这次改完后的账号行修改时刻)。
+/// `user.updated` 事件 payload(`updated_at` = 这次改完后的账号行修改时刻)。带全 `user.created` 的账号字段:
+/// 消费方只存一份快照的,收到哪个都能写全。
 pub(crate) fn user_updated(user: &User) -> Value {
     json!({
         "user_id": user.id,
         "username": user.username,
         "email": user.email,
         "email_verified": user.email_verified,
+        "phone": user.phone,
+        "created_at": user.created_at,
         "updated_at": user.updated_at,
     })
 }

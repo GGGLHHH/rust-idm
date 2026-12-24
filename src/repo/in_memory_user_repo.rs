@@ -13,7 +13,8 @@ use uuid::Uuid;
 use super::in_memory_support::{MemberRecord, OutboxStore, RoleStore, TenantStore, UserRow};
 use super::list_page::{ListPage, ListResult, SortDirection};
 use super::user_repo::{
-    NewPhoneUser, NewUser, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
+    AccountSecurity, NewPhoneUser, NewUser, PasswordOrigin, User, UserListFilter, UserListRow,
+    UserRepo, UserSortBy, UserWithHash,
 };
 use super::{event_payload, in_memory_support};
 use crate::idm_error::IdmError;
@@ -21,8 +22,14 @@ use crate::tenant::{MemberKey, MemberStatus, TenantStatus};
 
 /// 用户名 / 邮箱撞存活用户时的冲突消息(与 PG 实现同文)。
 const USER_TAKEN: &str = "Username or email already taken";
+/// 绑定的邮箱已被别的存活用户占用的冲突消息(与 PG 实现同文)。
+const EMAIL_TAKEN: &str = "Email already taken";
+/// 绑定的手机号已被别的存活用户占用的冲突消息(与 PG 实现同文)。
+const PHONE_TAKEN: &str = "Phone already taken";
 /// 手机号建号时用户名 / 手机号撞存活用户的冲突消息(与 PG 实现同文)。
 const PHONE_USER_TAKEN: &str = "Username or phone already taken";
+/// 改用户名时撞存活用户的冲突消息(与 PG 实现同文)。
+const USERNAME_TAKEN: &str = "Username already taken";
 /// 设初始密码时已有密码的冲突消息(与 PG 实现同文)。
 const PASSWORD_ALREADY_SET: &str = "Password already set";
 
@@ -32,6 +39,7 @@ struct UserFields<'fields> {
     email: Option<&'fields str>,
     phone: Option<&'fields str>,
     password_hash: Option<&'fields str>,
+    quick_signup: bool,
     /// 撞唯一时的冲突消息。
     taken: &'static str,
 }
@@ -43,6 +51,7 @@ impl<'fields> From<NewUser<'fields>> for UserFields<'fields> {
             email: user.email,
             phone: None,
             password_hash: Some(user.password_hash),
+            quick_signup: user.quick_signup,
             taken: USER_TAKEN,
         }
     }
@@ -55,6 +64,7 @@ impl<'fields> From<NewPhoneUser<'fields>> for UserFields<'fields> {
             email: None,
             phone: Some(user.phone),
             password_hash: None,
+            quick_signup: false,
             taken: PHONE_USER_TAKEN,
         }
     }
@@ -125,6 +135,9 @@ fn insert_user_row<T>(
         email_verified: false,
         phone: fields.phone.map(str::to_owned),
         password_hash: fields.password_hash.map(str::to_owned),
+        password_generated: fields.quick_signup,
+        quick_signup: fields.quick_signup,
+        username_changes: 0,
         created_at: now,
         updated_at: now,
         deleted_at: None,
@@ -201,11 +214,15 @@ impl UserRepo for InMemoryUserRepo {
     async fn find_by_identifier(&self, identifier: &str) -> Result<Option<UserWithHash>, IdmError> {
         let store = in_memory_support::lock(&self.store);
         // 镜像 PG 的 inner join user_password:没有密码的账号(手机号注册、还没设密码)查不到。
-        let found = store.values().find(|row| {
-            row.is_alive()
-                && row.password_hash.is_some()
-                && (row.username == identifier || row.email.as_deref() == Some(identifier))
-        });
+        let has_email = |row: &UserRow| row.email.as_deref() == Some(identifier);
+        let found = store
+            .values()
+            .filter(|row| {
+                row.is_alive()
+                    && row.password_hash.is_some()
+                    && (row.username == identifier || has_email(row))
+            })
+            .max_by_key(|row| has_email(row));
         Ok(found.and_then(|row| {
             let password_hash = row.password_hash.clone()?;
             Some(UserWithHash::new(row.to_user(), password_hash))
@@ -218,6 +235,62 @@ impl UserRepo for InMemoryUserRepo {
             .values()
             .find(|row| row.is_alive() && row.phone.as_deref() == Some(phone));
         Ok(found.map(UserRow::to_user))
+    }
+
+    async fn find_by_verified_email(&self, email: &str) -> Result<Option<User>, IdmError> {
+        let store = in_memory_support::lock(&self.store);
+        let found = store.values().find(|row| {
+            row.is_alive() && row.email_verified && row.email.as_deref() == Some(email)
+        });
+        Ok(found.map(UserRow::to_user))
+    }
+
+    async fn set_verified_email(
+        &self,
+        id: Uuid,
+        email: &str,
+        _by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        let mut store = in_memory_support::lock(&self.store);
+        // 镜像 PG 的存活唯一索引:先看用户在不在(PG 改到 0 行不会撞索引),再看邮箱被别人占了没有。
+        if !store.get(&id).is_some_and(UserRow::is_alive) {
+            return Err(IdmError::NotFound);
+        }
+        let taken = store
+            .values()
+            .any(|row| row.id != id && row.is_alive() && row.email.as_deref() == Some(email));
+        if taken {
+            return Err(IdmError::Conflict(EMAIL_TAKEN.to_owned()));
+        }
+        let row = store.get_mut(&id).ok_or(IdmError::NotFound)?;
+        row.email = Some(email.to_owned());
+        row.email_verified = true;
+        row.updated_at = OffsetDateTime::now_utc(); // 镜像 users 表的 updated_at 触发器
+        let user = row.to_user();
+        self.outbox
+            .emit("user.updated", user.id, event_payload::user_updated(&user));
+        Ok(user)
+    }
+
+    async fn set_phone(&self, id: Uuid, phone: &str, _by: Option<&str>) -> Result<User, IdmError> {
+        let mut store = in_memory_support::lock(&self.store);
+        // 顺序同 set_verified_email:先看用户在不在,再看号码被别人占了没有。
+        if !store.get(&id).is_some_and(UserRow::is_alive) {
+            return Err(IdmError::NotFound);
+        }
+        if store
+            .values()
+            .any(|row| row.id != id && row.takes_phone(phone))
+        {
+            return Err(IdmError::Conflict(PHONE_TAKEN.to_owned()));
+        }
+        let row = store.get_mut(&id).ok_or(IdmError::NotFound)?;
+        row.phone = Some(phone.to_owned());
+        row.updated_at = OffsetDateTime::now_utc(); // 镜像 users 表的 updated_at 触发器
+        let user = row.to_user();
+        self.outbox
+            .emit("user.updated", user.id, event_payload::user_updated(&user));
+        Ok(user)
     }
 
     async fn find_by_id(&self, id: Uuid) -> Result<User, IdmError> {
@@ -258,10 +331,10 @@ impl UserRepo for InMemoryUserRepo {
             .get_mut(&id)
             .filter(|row| row.is_alive())
             .ok_or(IdmError::NotFound)?;
-        // PUT 全量替换:username 必填、email 总替换(含清空),替换 email 即重置验证。
+        // PUT 全量替换:username 必填、email 总替换(含清空);邮箱换了就重置验证,没换则保留。
         row.username = username.to_owned();
+        row.email_verified = row.email_verified && row.email.as_deref() == email;
         row.email = email.map(str::to_owned);
-        row.email_verified = false;
         row.updated_at = OffsetDateTime::now_utc(); // 镜像 users 表的 updated_at 触发器
         let user = row.to_user();
         self.outbox
@@ -292,6 +365,7 @@ impl UserRepo for InMemoryUserRepo {
         // 镜像 PG 的 UPDATE user_password:还没有密码的账号改不到任何行(补设走 set_initial_password)。
         if let Some(current) = row.password_hash.as_mut() {
             password_hash.clone_into(current);
+            row.password_generated = false;
         }
         Ok(())
     }
@@ -313,11 +387,62 @@ impl UserRepo for InMemoryUserRepo {
             .get_mut(&user_id)
             .filter(|row| row.is_alive())
             .ok_or(IdmError::NotFound)?;
-        if row.password_hash.is_some() {
+        if row.password_hash.is_some() && !row.password_generated {
             return Err(IdmError::Conflict(PASSWORD_ALREADY_SET.to_owned()));
         }
         row.password_hash = Some(password_hash.to_owned());
+        row.password_generated = false;
         Ok(())
+    }
+
+    async fn account_security(&self, id: Uuid) -> Result<AccountSecurity, IdmError> {
+        let store = in_memory_support::lock(&self.store);
+        let row = store
+            .get(&id)
+            .filter(|row| row.is_alive())
+            .ok_or(IdmError::NotFound)?;
+        let password = match (&row.password_hash, row.password_generated) {
+            (None, _) => PasswordOrigin::Missing,
+            (Some(_), true) => PasswordOrigin::Generated,
+            (Some(_), false) => PasswordOrigin::Chosen,
+        };
+        Ok(AccountSecurity::new(
+            password,
+            row.quick_signup,
+            row.username_changes,
+        ))
+    }
+
+    async fn rename_quick_account(
+        &self,
+        id: Uuid,
+        username: &str,
+        max_changes: u32,
+        _by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        let mut store = in_memory_support::lock(&self.store);
+        let row = store
+            .get(&id)
+            .filter(|row| row.is_alive())
+            .ok_or(IdmError::NotFound)?;
+        // 镜像 PG:条件不满足就改到 0 行,轮不到撞唯一索引。
+        if !row.quick_signup || row.username_changes >= max_changes {
+            return Err(IdmError::Forbidden);
+        }
+        if store
+            .values()
+            .any(|row| row.id != id && row.takes(username, None))
+        {
+            return Err(IdmError::Conflict(USERNAME_TAKEN.to_owned()));
+        }
+        let row = store.get_mut(&id).ok_or(IdmError::NotFound)?;
+        username.clone_into(&mut row.username);
+        row.username_changes += 1;
+        row.updated_at = OffsetDateTime::now_utc(); // 镜像 users 表的 updated_at 触发器
+        let user = row.to_user();
+        self.outbox
+            .emit("user.updated", user.id, event_payload::user_updated(&user));
+        Ok(user)
     }
 
     async fn create_with_roles(

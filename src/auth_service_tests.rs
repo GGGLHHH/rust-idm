@@ -19,14 +19,15 @@ use crate::auth_user::AuthUser;
 use crate::clock::Clock;
 use crate::hs256_tokens::Hs256Tokens;
 use crate::idm_error::{CredentialFailure, IdmError};
-use crate::input::{ChangePasswordInput, LoginInput, RegisterInput};
+use crate::input::{ChangePasswordInput, LoginInput, RegisterInput, UpdateMeInput};
 use crate::login_candidates::LoginEntry;
 use crate::password_hasher::{FakeHasher, PasswordHasher};
 use crate::repo::{
-    InMemoryMemberRepo, InMemoryOutboxRepo, InMemoryRoleRepo, InMemorySessionRepo,
+    AccountSecurity, InMemoryMemberRepo, InMemoryOutboxRepo, InMemoryRoleRepo, InMemorySessionRepo,
     InMemoryTenantRepo, InMemoryUserRepo, ListPage, ListResult, MemberRepo, NewPhoneUser, NewRole,
-    NewTenant, NewUser, OutboxRepo, RoleGrant, RoleRepo, Session, SessionRepo, SortDirection,
-    TenantRepo, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
+    NewTenant, NewUser, OutboxRepo, PasswordOrigin, RoleGrant, RoleRepo, Session, SessionRepo,
+    SortDirection, TenantRepo, User, UserListFilter, UserListRow, UserRepo, UserSortBy,
+    UserWithHash,
 };
 use crate::tenant::{DEFAULT_TENANT_ID, MemberKey, MemberStatus, RoleScope, TenantStatus};
 use crate::token::{TokenClaims, TokenSigner, TokenVerifier};
@@ -65,6 +66,7 @@ fn login_input(identifier: &str, password: &str) -> LoginInput {
     LoginInput {
         identifier: identifier.to_owned(),
         password: password.to_owned(),
+        ..LoginInput::default()
     }
 }
 
@@ -1384,6 +1386,197 @@ async fn set_initial_password_enables_password_login_once() {
     assert!(matches!(unknown, Err(IdmError::NotFound)), "{unknown:?}");
 }
 
+const EMAIL: &str = "alice@example.com";
+
+/// 绑定后能用邮箱登录(大小写、空白不计);填了但没验证的邮箱登录不了。
+#[tokio::test]
+async fn verified_email_logs_in_only_after_binding() {
+    let service = isolated_service();
+    let alice = service
+        .register(register_input("alice"), None)
+        .await
+        .unwrap()
+        .user;
+    let input = UpdateMeInput {
+        username: "alice".to_owned(),
+        email: Some(EMAIL.to_owned()),
+    };
+    service.update_me(alice.id, input, None).await.unwrap();
+    let unverified = service.login_with_verified_email(EMAIL).await;
+    assert!(
+        matches!(unverified, Err(IdmError::NotFound)),
+        "{unverified:?}"
+    );
+
+    let bound = service
+        .bind_verified_email(alice.id, " Alice@Example.com ", None)
+        .await
+        .unwrap();
+    assert_eq!(bound.email.as_deref(), Some(EMAIL));
+    assert!(bound.email_verified);
+    let logged_in = service.login_with_verified_email(EMAIL).await.unwrap();
+    assert_eq!(logged_in.user.id, alice.id);
+
+    let bob = service
+        .register(register_input("bob"), None)
+        .await
+        .unwrap()
+        .user;
+    let taken = service.bind_verified_email(bob.id, EMAIL, None).await;
+    assert!(matches!(taken, Err(IdmError::Conflict(_))), "{taken:?}");
+    for bad in ["", "alice", "@example.com", "alice@", "a@b@c", "a b@c.d"] {
+        let result = service.login_with_verified_email(bad).await;
+        assert!(
+            matches!(result, Err(IdmError::InvalidInput(_))),
+            "{bad:?}: {result:?}"
+        );
+    }
+}
+
+/// 重设密码:旧密码和旧会话都失效,新密码能登录;没有密码的账号(手机号注册的)也能这样设上。
+/// 手机号 + 密码:设过密码才行;别人把这个号码起成用户名,两个人各登各的。
+#[tokio::test]
+async fn phone_logs_in_with_its_password() {
+    const PHONE: &str = "+8613800000001";
+    let service = isolated_service();
+    let owner = service
+        .register_with_verified_phone(PHONE, None)
+        .await
+        .unwrap()
+        .user;
+    let squatter = service
+        .register(register_input("13800000001"), None)
+        .await
+        .unwrap()
+        .user;
+    let login = async |password: &str| {
+        let input = LoginInput {
+            phone: Some(PHONE.to_owned()),
+            ..login_input("13800000001", password)
+        };
+        service.login(input).await.map(|outcome| outcome.user.id)
+    };
+    assert!(login("owner-pass").await.is_err(), "还没设密码");
+    let password = "owner-pass".to_owned();
+    service
+        .set_initial_password(owner.id, password)
+        .await
+        .unwrap();
+    assert_eq!(login("owner-pass").await.unwrap(), owner.id);
+    assert_eq!(login("password123").await.unwrap(), squatter.id);
+    assert!(login("wrong-pass").await.is_err());
+}
+
+/// 已有账号绑定手机号:之后能用它登录、重设密码(换掉自动生成的,撤销别处的会话);别人占用的绑不了。
+#[tokio::test]
+async fn bound_phone_logs_in_and_resets_the_password() {
+    const PHONE: &str = "+8613800000001";
+    let service = isolated_service();
+    let input = RegisterInput {
+        quick_signup: true,
+        ..register_input("quick")
+    };
+    let first = service.register(input, None).await.unwrap();
+    let user_id = first.user.id;
+    let bad = service
+        .bind_verified_phone(user_id, "13800000001", None)
+        .await;
+    assert!(matches!(bad, Err(IdmError::InvalidInput(_))), "{bad:?}");
+    let bound = service.bind_verified_phone(user_id, PHONE, None).await;
+    assert_eq!(bound.unwrap().phone.as_deref(), Some(PHONE));
+    let logged_in = service.login_with_verified_phone(PHONE).await.unwrap();
+    assert_eq!(logged_in.user.id, user_id);
+
+    let password = "my-own-pass".to_owned();
+    let reset = service
+        .reset_password_with_verified_phone(PHONE, password)
+        .await
+        .unwrap();
+    assert_eq!(reset.user.id, user_id);
+    assert!(service.refresh(&first.refresh_token).await.is_err());
+    let security = service.account_security(user_id).await.unwrap();
+    assert_eq!(security.password, PasswordOrigin::Chosen);
+    let unknown = service
+        .reset_password_with_verified_phone("+8613800000002", "my-own-pass".to_owned())
+        .await;
+    assert!(matches!(unknown, Err(IdmError::NotFound)), "不注册账号");
+
+    let other = service
+        .register(register_input("other"), None)
+        .await
+        .unwrap();
+    let taken = service
+        .bind_verified_phone(other.user.id, PHONE, None)
+        .await;
+    assert!(matches!(taken, Err(IdmError::Conflict(_))), "{taken:?}");
+}
+
+#[tokio::test]
+async fn quick_signup_sets_a_password_without_the_old_one_and_renames() {
+    let service = isolated_service();
+    let input = RegisterInput {
+        quick_signup: true,
+        ..register_input("quick")
+    };
+    let user = service.register(input, None).await.unwrap().user;
+    let security = service.account_security(user.id).await.unwrap();
+    assert_eq!(security.password, PasswordOrigin::Generated);
+
+    let password = "my-own-pass".to_owned();
+    service
+        .set_initial_password(user.id, password)
+        .await
+        .unwrap();
+    let again = service
+        .set_initial_password(user.id, "another-pass".to_owned())
+        .await;
+    assert!(matches!(again, Err(IdmError::Conflict(_))), "{again:?}");
+
+    let rename = async |name| service.rename_quick_account(user.id, name, 1, None).await;
+    assert_eq!(
+        rename("QUICK").await.unwrap().username,
+        "quick",
+        "没变不算次数"
+    );
+    assert_eq!(rename(" Easy-Name ").await.unwrap().username, "easy-name");
+    let used_up = rename("third").await;
+    assert!(matches!(used_up, Err(IdmError::Forbidden)), "{used_up:?}");
+}
+
+#[tokio::test]
+async fn reset_password_with_verified_email_replaces_password_and_sessions() {
+    let service = isolated_service();
+    let phone_user = service
+        .register_with_verified_phone(PHONE, None)
+        .await
+        .unwrap();
+    let user = &phone_user.user;
+    service
+        .bind_verified_email(user.id, EMAIL, None)
+        .await
+        .unwrap();
+    for password in ["password123", "password456"] {
+        let outcome = service
+            .reset_password_with_verified_email(EMAIL, password.to_owned())
+            .await
+            .unwrap();
+        assert_eq!(outcome.user.id, user.id);
+        assert!(service.refresh(&outcome.refresh_token).await.is_ok());
+    }
+    assert!(service.refresh(&phone_user.refresh_token).await.is_err());
+    let old = service
+        .login(login_input(&user.username, "password123"))
+        .await;
+    assert!(
+        matches!(old, Err(IdmError::InvalidCredentials(_))),
+        "{old:?}"
+    );
+    service
+        .login(login_input(EMAIL, "password456"))
+        .await
+        .unwrap();
+}
+
 /// 不是 E.164 的号码:登录和注册都 `InvalidInput`,什么都不建;8 位和 15 位是边界内。
 #[tokio::test]
 async fn phone_methods_reject_numbers_that_are_not_e164() {
@@ -1541,6 +1734,23 @@ impl UserRepo for UsernameCollisions {
         self.inner.find_by_phone(phone).await
     }
 
+    async fn find_by_verified_email(&self, email: &str) -> Result<Option<User>, IdmError> {
+        self.inner.find_by_verified_email(email).await
+    }
+
+    async fn set_verified_email(
+        &self,
+        id: Uuid,
+        email: &str,
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        self.inner.set_verified_email(id, email, by).await
+    }
+
+    async fn set_phone(&self, id: Uuid, phone: &str, by: Option<&str>) -> Result<User, IdmError> {
+        self.inner.set_phone(id, phone, by).await
+    }
+
     async fn create_phone_user_with_membership(
         &self,
         user: NewPhoneUser<'_>,
@@ -1568,6 +1778,22 @@ impl UserRepo for UsernameCollisions {
     ) -> Result<(), IdmError> {
         self.inner
             .set_initial_password(user_id, password_hash)
+            .await
+    }
+
+    async fn account_security(&self, id: Uuid) -> Result<AccountSecurity, IdmError> {
+        self.inner.account_security(id).await
+    }
+
+    async fn rename_quick_account(
+        &self,
+        id: Uuid,
+        username: &str,
+        max_changes: u32,
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        self.inner
+            .rename_quick_account(id, username, max_changes, by)
             .await
     }
 }
