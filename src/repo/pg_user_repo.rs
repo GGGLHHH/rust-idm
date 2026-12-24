@@ -15,7 +15,8 @@ use uuid::Uuid;
 use super::list_page::{ListPage, ListResult, SortDirection};
 use super::pg_schema::{Roles, TenantMembers, UserPassword, UserRoles, Users};
 use super::user_repo::{
-    NewPhoneUser, NewUser, User, UserListFilter, UserListRow, UserRepo, UserSortBy, UserWithHash,
+    AccountSecurity, NewPhoneUser, NewUser, PasswordOrigin, User, UserListFilter, UserListRow,
+    UserRepo, UserSortBy, UserWithHash,
 };
 use super::{event_payload, pg_support};
 use crate::idm_error::IdmError;
@@ -23,8 +24,14 @@ use crate::tenant::MemberKey;
 
 /// 用户名 / 邮箱撞存活唯一索引时的冲突消息(与内存实现同文)。
 const USER_TAKEN: &str = "Username or email already taken";
+/// 绑定的手机号已被别的存活用户占用的冲突消息(与内存实现同文)。
+const PHONE_TAKEN: &str = "Phone already taken";
 /// 手机号建号时用户名 / 手机号撞存活唯一索引的冲突消息(与内存实现同文)。
 const PHONE_USER_TAKEN: &str = "Username or phone already taken";
+/// 绑定的邮箱已被别的存活用户占用的冲突消息(与内存实现同文)。
+const EMAIL_TAKEN: &str = "Email already taken";
+/// 改用户名时撞存活唯一索引的冲突消息(与内存实现同文)。
+const USERNAME_TAKEN: &str = "Username already taken";
 /// 设初始密码时已有密码的冲突消息(与内存实现同文)。
 const PASSWORD_ALREADY_SET: &str = "Password already set";
 
@@ -54,11 +61,20 @@ impl From<UserRow> for User {
     }
 }
 
+/// `account_security` 的读回行;没有 `user_password` 行时 `password_generated` 为空。
+#[derive(sqlx::FromRow)]
+struct SecurityRow {
+    password_generated: Option<bool>,
+    quick_signup: bool,
+    username_changes: i32,
+}
+
 /// 建 `users` 行要写的列:`NewUser` 和 `NewPhoneUser` 归一成它(密码另插 `user_password`)。
 struct UserFields<'fields> {
     username: &'fields str,
     email: Option<&'fields str>,
     phone: Option<&'fields str>,
+    quick_signup: bool,
     /// 撞唯一时的冲突消息。
     taken: &'static str,
 }
@@ -142,6 +158,7 @@ async fn insert_user(
             Users::Username,
             Users::Email,
             Users::Phone,
+            Users::QuickSignup,
             Users::CreatedBy,
             Users::UpdatedBy,
         ])
@@ -150,6 +167,7 @@ async fn insert_user(
             fields.username.to_owned().into(),
             fields.email.map(str::to_owned).into(),
             fields.phone.map(str::to_owned).into(),
+            fields.quick_signup.into(),
             by.into(),
             by.into(),
         ])
@@ -182,14 +200,23 @@ async fn insert_user_with_password(
         username: new_user.username,
         email: new_user.email,
         phone: None,
+        quick_signup: new_user.quick_signup,
         taken: USER_TAKEN,
     };
     let user = insert_user(tx, id, fields, by).await?;
 
     let (password_sql, password_values) = Query::insert()
         .into_table(UserPassword::Table)
-        .columns([UserPassword::UserId, UserPassword::PasswordHash])
-        .values_panic([id.into(), new_user.password_hash.to_owned().into()])
+        .columns([
+            UserPassword::UserId,
+            UserPassword::PasswordHash,
+            UserPassword::Generated,
+        ])
+        .values_panic([
+            id.into(),
+            new_user.password_hash.to_owned().into(),
+            new_user.quick_signup.into(),
+        ])
         .build_sqlx(PostgresQueryBuilder);
     sqlx::query_with(AssertSqlSafe(password_sql), password_values)
         .execute(&mut **tx)
@@ -309,7 +336,7 @@ impl UserRepo for PgUserRepo {
 
     #[tracing::instrument(name = "pg.users.find_by_identifier", skip_all)]
     async fn find_by_identifier(&self, identifier: &str) -> Result<Option<UserWithHash>, IdmError> {
-        // WHERE (username = $ OR email = $) AND deleted_at IS NULL
+        // WHERE (username = $ OR email = $) AND deleted_at IS NULL ORDER BY email = $ DESC NULLS LAST LIMIT 1
         let (sql, values) = Query::select()
             .column((Users::Table, Users::Id))
             .column((Users::Table, Users::Username))
@@ -331,6 +358,12 @@ impl UserRepo for PgUserRepo {
                     .add(Expr::col((Users::Table, Users::Email)).eq(identifier)),
             )
             .and_where(Expr::col((Users::Table, Users::DeletedAt)).is_null())
+            .order_by_expr_with_nulls(
+                Expr::col((Users::Table, Users::Email)).eq(identifier),
+                Order::Desc,
+                NullOrdering::Last,
+            )
+            .limit(1)
             .build_sqlx(PostgresQueryBuilder);
         let row: Option<UserHashRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
             .fetch_optional(&self.pool)
@@ -371,6 +404,100 @@ impl UserRepo for PgUserRepo {
             .await
             .map_err(pg_support::internal)?;
         Ok(row.map(User::from))
+    }
+
+    #[tracing::instrument(name = "pg.users.find_by_verified_email", skip_all)]
+    async fn find_by_verified_email(&self, email: &str) -> Result<Option<User>, IdmError> {
+        let (sql, values) = Query::select()
+            .columns([
+                Users::Id,
+                Users::Username,
+                Users::Email,
+                Users::EmailVerified,
+                Users::Phone,
+                Users::CreatedAt,
+                Users::UpdatedAt,
+            ])
+            .from(Users::Table)
+            .and_where(Expr::col(Users::Email).eq(email))
+            .and_where(Expr::col(Users::EmailVerified).eq(true))
+            .and_where(Expr::col(Users::DeletedAt).is_null())
+            .build_sqlx(PostgresQueryBuilder);
+        let row: Option<UserRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(pg_support::internal)?;
+        Ok(row.map(User::from))
+    }
+
+    #[tracing::instrument(name = "pg.users.set_verified_email", skip_all)]
+    async fn set_verified_email(
+        &self,
+        id: Uuid,
+        email: &str,
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        // 事务:UPDATE + emit outbox 同提交(同 update)。
+        let mut tx = self.pool.begin().await.map_err(pg_support::internal)?;
+        let (sql, values) = Query::update()
+            .table(Users::Table)
+            .value(Users::Email, email.to_owned())
+            .value(Users::EmailVerified, true)
+            .value(Users::UpdatedBy, by)
+            .and_where(Expr::col(Users::Id).eq(id))
+            .and_where(Expr::col(Users::DeletedAt).is_null())
+            .returning(Query::returning().columns([
+                Users::Id,
+                Users::Username,
+                Users::Email,
+                Users::EmailVerified,
+                Users::Phone,
+                Users::CreatedAt,
+                Users::UpdatedAt,
+            ]))
+            .build_sqlx(PostgresQueryBuilder);
+        let row: UserRow = sqlx::query_as_with(AssertSqlSafe(sql), values)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|e| pg_support::map_unique(e, EMAIL_TAKEN))?
+            .ok_or(IdmError::NotFound)?;
+        let user = User::from(row);
+        pg_support::emit_outbox(
+            &mut tx,
+            "user.updated",
+            user.id,
+            event_payload::user_updated(&user),
+        )
+        .await?;
+        tx.commit().await.map_err(pg_support::internal)?;
+        Ok(user)
+    }
+
+    #[tracing::instrument(name = "pg.users.set_phone", skip_all)]
+    async fn set_phone(&self, id: Uuid, phone: &str, by: Option<&str>) -> Result<User, IdmError> {
+        // 事务:UPDATE + emit outbox 同提交(同 update)。
+        let mut tx = self.pool.begin().await.map_err(pg_support::internal)?;
+        let row: UserRow = sqlx::query_as(
+            "update users set phone = $2, updated_by = $3 where id = $1 and deleted_at is null \
+             returning id, username, email, email_verified, phone, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(phone)
+        .bind(by)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| pg_support::map_unique(e, PHONE_TAKEN))?
+        .ok_or(IdmError::NotFound)?;
+        let user = User::from(row);
+        pg_support::emit_outbox(
+            &mut tx,
+            "user.updated",
+            user.id,
+            event_payload::user_updated(&user),
+        )
+        .await?;
+        tx.commit().await.map_err(pg_support::internal)?;
+        Ok(user)
     }
 
     #[tracing::instrument(name = "pg.users.find_by_id", skip_all)]
@@ -439,12 +566,19 @@ impl UserRepo for PgUserRepo {
             .await
             .map_err(|e| IdmError::Internal(e.into()))?;
 
-        // PUT 全量替换:username/email 都 set(email 含清空 null),替换 email 即重置 email_verified。
+        // PUT 全量替换:username/email 都 set(email 含清空 null)。邮箱换了就重置 email_verified,没换则保留
+        // (SET 右边读到的是旧行;清空时 `is not distinct from` 不成立于有值的旧行,照样重置)。
         let (sql, values) = Query::update()
             .table(Users::Table)
             .value(Users::Username, username.to_owned())
             .value(Users::Email, email.map(str::to_owned))
-            .value(Users::EmailVerified, false)
+            .value(
+                Users::EmailVerified,
+                Expr::cust_with_values(
+                    r#""email_verified" and "email" is not distinct from $1"#,
+                    [email.map(str::to_owned)],
+                ),
+            )
             .value(Users::UpdatedBy, by)
             .and_where(Expr::col(Users::Id).eq(id))
             .and_where(Expr::col(Users::DeletedAt).is_null())
@@ -517,6 +651,7 @@ impl UserRepo for PgUserRepo {
             .table(UserPassword::Table)
             .value(UserPassword::PasswordHash, password_hash.to_owned())
             .value(UserPassword::PasswordUpdatedAt, OffsetDateTime::now_utc())
+            .value(UserPassword::Generated, false)
             .and_where(Expr::col(UserPassword::UserId).eq(user_id))
             .build_sqlx(PostgresQueryBuilder);
         sqlx::query_with(AssertSqlSafe(sql), values)
@@ -552,7 +687,7 @@ impl UserRepo for PgUserRepo {
         user_id: Uuid,
         password_hash: &str,
     ) -> Result<(), IdmError> {
-        // 一个事务:锁住存活用户行(FOR SHARE:挡住同时进行的软删)→ 插 user_password,已有行即冲突。
+        // 一个事务:锁住存活用户行(FOR SHARE:挡住同时进行的软删)→ 写 user_password,已有自己设的密码即冲突。
         let mut tx = self.pool.begin().await.map_err(pg_support::internal)?;
         let alive: Option<i32> = sqlx::query_scalar(
             "select 1 from users where id = $1 and deleted_at is null for share",
@@ -564,26 +699,90 @@ impl UserRepo for PgUserRepo {
         if alive.is_none() {
             return Err(IdmError::NotFound);
         }
-        // 主键冲突 do nothing:并发的两次设置,后提交的那个插到 0 行 → Conflict。
-        let (sql, values) = Query::insert()
-            .into_table(UserPassword::Table)
-            .columns([UserPassword::UserId, UserPassword::PasswordHash])
-            .values_panic([user_id.into(), password_hash.to_owned().into()])
-            .on_conflict(
-                OnConflict::column(UserPassword::UserId)
-                    .do_nothing()
-                    .to_owned(),
-            )
-            .build_sqlx(PostgresQueryBuilder);
-        let inserted = sqlx::query_with(AssertSqlSafe(sql), values)
-            .execute(&mut *tx)
-            .await
-            .map_err(pg_support::internal)?;
-        if inserted.rows_affected() == 0 {
+        // 已有行只在密码是自动生成的时候才换:并发的两次设置,后提交的那个写到 0 行 → Conflict。
+        let written = sqlx::query(
+            "insert into user_password (user_id, password_hash) values ($1, $2) \
+             on conflict (user_id) do update \
+             set password_hash = excluded.password_hash, password_updated_at = $3, generated = false \
+             where user_password.generated",
+        )
+        .bind(user_id)
+        .bind(password_hash)
+        .bind(OffsetDateTime::now_utc())
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_support::internal)?;
+        if written.rows_affected() == 0 {
             return Err(IdmError::Conflict(PASSWORD_ALREADY_SET.to_owned()));
         }
         tx.commit().await.map_err(pg_support::internal)?;
         Ok(())
+    }
+
+    #[tracing::instrument(name = "pg.users.account_security", skip_all)]
+    async fn account_security(&self, id: Uuid) -> Result<AccountSecurity, IdmError> {
+        let row: SecurityRow = sqlx::query_as(
+            "select p.generated as password_generated, u.quick_signup, u.username_changes \
+             from users u left join user_password p on p.user_id = u.id \
+             where u.id = $1 and u.deleted_at is null",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(pg_support::internal)?
+        .ok_or(IdmError::NotFound)?;
+        let password = match row.password_generated {
+            None => PasswordOrigin::Missing,
+            Some(true) => PasswordOrigin::Generated,
+            Some(false) => PasswordOrigin::Chosen,
+        };
+        let username_changes = u32::try_from(row.username_changes).unwrap_or(0);
+        Ok(AccountSecurity::new(
+            password,
+            row.quick_signup,
+            username_changes,
+        ))
+    }
+
+    #[tracing::instrument(name = "pg.users.rename_quick_account", skip_all)]
+    async fn rename_quick_account(
+        &self,
+        id: Uuid,
+        username: &str,
+        max_changes: u32,
+        by: Option<&str>,
+    ) -> Result<User, IdmError> {
+        // 事务:UPDATE + emit outbox 同提交(同 update)。次数在 WHERE 里判:并发改名不会超。
+        let mut tx = self.pool.begin().await.map_err(pg_support::internal)?;
+        let renamed: Option<UserRow> = sqlx::query_as(
+            "update users \
+             set username = $2, username_changes = username_changes + 1, updated_by = $4 \
+             where id = $1 and deleted_at is null and quick_signup and username_changes < $3 \
+             returning id, username, email, email_verified, phone, created_at, updated_at",
+        )
+        .bind(id)
+        .bind(username)
+        .bind(i64::from(max_changes))
+        .bind(by)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| pg_support::map_unique(e, USERNAME_TAKEN))?;
+        let Some(row) = renamed else {
+            tx.rollback().await.map_err(pg_support::internal)?;
+            // 账号不在 → NotFound;在,就是不能改(不是一键生成的 / 次数用完)。
+            self.find_by_id(id).await?;
+            return Err(IdmError::Forbidden);
+        };
+        let user = User::from(row);
+        pg_support::emit_outbox(
+            &mut tx,
+            "user.updated",
+            user.id,
+            event_payload::user_updated(&user),
+        )
+        .await?;
+        tx.commit().await.map_err(pg_support::internal)?;
+        Ok(user)
     }
 
     #[tracing::instrument(name = "pg.users.create_with_roles", skip_all)]
@@ -685,6 +884,7 @@ impl UserRepo for PgUserRepo {
             username: new_user.username,
             email: None,
             phone: Some(new_user.phone),
+            quick_signup: false,
             taken: PHONE_USER_TAKEN,
         };
         let user = insert_user(&mut tx, id, fields, by).await?;

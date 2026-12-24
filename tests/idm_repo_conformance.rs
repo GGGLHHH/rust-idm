@@ -7,10 +7,10 @@
 //! PG 入口:`just test-pg`(需 DATABASE_URL 连 idm role + 跑着的 pg)。
 
 use idm::{
-    DEFAULT_TENANT_ID, IdmError, ListPage, ListResult, MemberKey, MemberRepo, MemberStatus,
-    Membership, NewPhoneUser, NewRole, NewTenant, NewUser, OutboxRecord, OutboxRepo, RoleGrant,
-    RoleRepo, RoleScope, SessionRepo, SortDirection, TenantRepo, TenantStatus, UserListFilter,
-    UserListRow, UserRepo, UserSortBy,
+    AccountSecurity, DEFAULT_TENANT_ID, IdmError, ListPage, ListResult, MemberKey, MemberRepo,
+    MemberStatus, Membership, NewPhoneUser, NewRole, NewTenant, NewUser, OutboxRecord, OutboxRepo,
+    PasswordOrigin, RoleGrant, RoleRepo, RoleScope, SessionRepo, SortDirection, TenantRepo,
+    TenantStatus, UserListFilter, UserListRow, UserRepo, UserSortBy,
 };
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
@@ -31,6 +31,7 @@ async fn idm_repo_contract(
                 username: "alice",
                 email: Some("a@b.com"),
                 password_hash: "hash1",
+                ..NewUser::default()
             },
             Some("sys"),
         )
@@ -47,7 +48,8 @@ async fn idm_repo_contract(
                 NewUser {
                     username: "alice",
                     email: None,
-                    password_hash: "h"
+                    password_hash: "h",
+                    ..NewUser::default()
                 },
                 None
             )
@@ -66,6 +68,7 @@ async fn idm_repo_contract(
                 username: "bob",
                 email: None,
                 password_hash: "h2",
+                ..NewUser::default()
             },
             None,
         )
@@ -272,6 +275,7 @@ async fn idm_user_admin_contract(
                 username: "alice",
                 email: Some("a@x.io"),
                 password_hash: "h",
+                ..NewUser::default()
             },
             &[admin],
             None,
@@ -284,6 +288,7 @@ async fn idm_user_admin_contract(
                 username: "bob",
                 email: None,
                 password_hash: "h",
+                ..NewUser::default()
             },
             &[editor],
             None,
@@ -296,6 +301,7 @@ async fn idm_user_admin_contract(
                 username: "carol",
                 email: Some("c@x.io"),
                 password_hash: "h",
+                ..NewUser::default()
             },
             &[admin, editor],
             None,
@@ -308,6 +314,7 @@ async fn idm_user_admin_contract(
                 username: "dave",
                 email: None,
                 password_hash: "h",
+                ..NewUser::default()
             },
             &[],
             None,
@@ -322,7 +329,8 @@ async fn idm_user_admin_contract(
                 NewUser {
                     username: "alice",
                     email: None,
-                    password_hash: "h"
+                    password_hash: "h",
+                    ..NewUser::default()
                 },
                 &[],
                 None
@@ -523,6 +531,7 @@ async fn idm_user_admin_contract(
                     username,
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 &[],
                 None,
@@ -570,6 +579,7 @@ async fn idm_user_admin_contract(
                     username,
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 &[],
                 None,
@@ -636,6 +646,7 @@ async fn idm_outbox_contract(
                 username: "dana",
                 email: Some("dana@x.io"),
                 password_hash: "h",
+                ..NewUser::default()
             },
             &[editor],
             None,
@@ -665,6 +676,7 @@ async fn idm_outbox_contract(
                 username: "erin",
                 email: None,
                 password_hash: "h",
+                ..NewUser::default()
             },
             None,
         )
@@ -724,7 +736,8 @@ async fn idm_outbox_contract(
                 NewUser {
                     username: "erin",
                     email: None,
-                    password_hash: "h"
+                    password_hash: "h",
+                    ..NewUser::default()
                 },
                 &[],
                 None
@@ -742,6 +755,7 @@ async fn idm_outbox_contract(
                 username: "frank",
                 email: None,
                 password_hash: "h",
+                ..NewUser::default()
             },
             &[bogus_role],
             None,
@@ -846,6 +860,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -858,6 +873,7 @@ mod idm_tenant_contract {
                     username: "bob",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -1074,6 +1090,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -1213,6 +1230,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -1225,6 +1243,7 @@ mod idm_tenant_contract {
                     username: "bob",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -1538,6 +1557,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -1667,6 +1687,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -1907,6 +1928,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -1919,6 +1941,7 @@ mod idm_tenant_contract {
                     username: "bob",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -2018,6 +2041,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -2280,6 +2304,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: Some("a@x.com"),
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 DEFAULT_TENANT_ID,
                 &[tenant_user_role],
@@ -2325,6 +2350,7 @@ mod idm_tenant_contract {
                     username: "bob",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 acme.id,
                 &[tenant_user_role],
@@ -2356,6 +2382,7 @@ mod idm_tenant_contract {
                     username: "carol",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 Uuid::now_v7(),
                 &[tenant_user_role],
@@ -2390,6 +2417,7 @@ mod idm_tenant_contract {
                     username: "dave",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 gone.id,
                 &[],
@@ -2415,7 +2443,8 @@ mod idm_tenant_contract {
                     NewUser {
                         username: "erin",
                         email: None,
-                        password_hash: "h"
+                        password_hash: "h",
+                        ..NewUser::default()
                     },
                     DEFAULT_TENANT_ID,
                     &[Uuid::now_v7()],
@@ -2440,7 +2469,8 @@ mod idm_tenant_contract {
                     NewUser {
                         username: "alice",
                         email: None,
-                        password_hash: "h"
+                        password_hash: "h",
+                        ..NewUser::default()
                     },
                     DEFAULT_TENANT_ID,
                     &[tenant_user_role],
@@ -2474,6 +2504,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -2547,6 +2578,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -2721,6 +2753,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -2733,6 +2766,7 @@ mod idm_tenant_contract {
                     username: "bob",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -2745,6 +2779,7 @@ mod idm_tenant_contract {
                     username: "carol",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -2866,6 +2901,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -2878,6 +2914,7 @@ mod idm_tenant_contract {
                     username: "bob",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -3021,6 +3058,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -3413,6 +3451,189 @@ mod idm_tenant_contract {
         assert_eq!(third.username, "alice");
     }
 
+    /// 已验证的邮箱:设上才查得到;撞别的存活账号 → `Conflict`;`update` 邮箱没换保留验证、换了重置;软删后查不到。
+    pub(crate) async fn verified_email_is_set_kept_and_reset(repos: Repos) {
+        const EMAIL: &str = "alice@example.com";
+        let users = &repos.users;
+        let mut ids = Vec::new();
+        for username in ["alice", "bob"] {
+            let phone = format!("+861380000000{}", ids.len());
+            let new_user = NewPhoneUser {
+                username,
+                phone: &phone,
+            };
+            let user = users
+                .create_phone_user_with_membership(new_user, None, &[], None)
+                .await
+                .unwrap();
+            ids.push(user.id);
+        }
+        let (alice, bob) = (ids[0], ids[1]);
+
+        users
+            .update(alice, "alice", Some(EMAIL), None)
+            .await
+            .unwrap();
+        assert!(users.find_by_verified_email(EMAIL).await.unwrap().is_none());
+        // 别人填了但没验证,也算占用
+        let taken = users.set_verified_email(bob, EMAIL, None).await;
+        assert!(matches!(taken, Err(IdmError::Conflict(_))), "{taken:?}");
+
+        let bound = users.set_verified_email(alice, EMAIL, None).await.unwrap();
+        assert!(bound.email_verified);
+        let found = users.find_by_verified_email(EMAIL).await.unwrap().unwrap();
+        assert_eq!(found.id, alice);
+
+        let renamed = users
+            .update(alice, "alice2", Some(EMAIL), None)
+            .await
+            .unwrap();
+        assert!(renamed.email_verified, "邮箱没换,保留验证");
+        let changed = users
+            .update(alice, "alice2", Some("new@example.com"), None)
+            .await
+            .unwrap();
+        assert!(!changed.email_verified, "邮箱换了,重置");
+        users.set_verified_email(alice, EMAIL, None).await.unwrap();
+        let cleared = users.update(alice, "alice2", None, None).await.unwrap();
+        assert!(!cleared.email_verified, "邮箱清空,重置");
+
+        users.set_verified_email(alice, EMAIL, None).await.unwrap();
+        users.soft_delete(alice, None).await.unwrap();
+        assert!(users.find_by_verified_email(EMAIL).await.unwrap().is_none());
+        let gone = users.set_verified_email(alice, EMAIL, None).await;
+        assert!(matches!(gone, Err(IdmError::NotFound)), "{gone:?}");
+        users.set_verified_email(bob, EMAIL, None).await.unwrap();
+    }
+
+    /// 换手机号:查得到新的、查不到旧的,旧号码空出来;撞别的存活账号 → `Conflict`;事件带手机号和建号时刻。
+    pub(crate) async fn phone_can_be_set_and_replaced(repos: Repos) {
+        const PHONES: [&str; 2] = ["+8613800000001", "+8613800000002"];
+        let users = &repos.users;
+        let mut ids = Vec::new();
+        for username in ["alice", "bob"] {
+            let new_user = NewUser {
+                username,
+                password_hash: "hash",
+                ..NewUser::default()
+            };
+            ids.push(users.create(new_user, None).await.unwrap().id);
+        }
+        let (alice, bob) = (ids[0], ids[1]);
+        repos.drain_outbox().await;
+        for phone in PHONES {
+            let user = users.set_phone(alice, phone, None).await.unwrap();
+            assert_eq!(user.phone.as_deref(), Some(phone));
+        }
+        let events = repos.outbox.poll_unpublished(100).await.unwrap();
+        let payload = &events[1].payload;
+        assert_eq!(events[1].event_type, "user.updated");
+        assert_eq!(payload["phone"], PHONES[1]);
+        assert!(!payload["created_at"].is_null());
+        let found = users.find_by_phone(PHONES[1]).await.unwrap();
+        assert_eq!(found.unwrap().id, alice);
+
+        let taken = users.set_phone(bob, PHONES[1], None).await;
+        assert!(matches!(taken, Err(IdmError::Conflict(_))), "{taken:?}");
+        users.set_phone(bob, PHONES[0], None).await.unwrap();
+        users.soft_delete(alice, None).await.unwrap();
+        let gone = users.set_phone(alice, "+8613800000003", None).await;
+        assert!(matches!(gone, Err(IdmError::NotFound)), "{gone:?}");
+        users.set_phone(bob, PHONES[1], None).await.unwrap();
+    }
+
+    /// 用户名恰好是别人邮箱的账号,挡不住邮箱的主人:按这个邮箱查到的是邮箱的主人。
+    pub(crate) async fn identifier_prefers_the_email_owner(repos: Repos) {
+        const EMAIL: &str = "alice@example.com";
+        let squatter = NewUser {
+            username: EMAIL,
+            password_hash: "squatter",
+            ..NewUser::default()
+        };
+        let alice = NewUser {
+            username: "alice",
+            email: Some(EMAIL),
+            password_hash: "alice",
+            ..NewUser::default()
+        };
+        repos.users.create(squatter, None).await.unwrap();
+        repos.users.create(alice, None).await.unwrap();
+        let found = repos.users.find_by_identifier(EMAIL).await.unwrap();
+        assert_eq!(found.unwrap().user.username, "alice");
+    }
+
+    /// 一键生成的账号:密码是自动生成的,设一次自己的就不能再走 `set_initial_password`;`update_password` 也算换成自己的。
+    /// 改用户名有次数上限,占用 / 不是一键生成的 / 用完都不改、不计数。
+    pub(crate) async fn quick_account_tracks_password_and_renames(repos: Repos) {
+        let users = &repos.users;
+        let mut ids = Vec::new();
+        for (username, quick_signup) in [("quick", true), ("quick2", true), ("plain", false)] {
+            let new_user = NewUser {
+                username,
+                password_hash: "generated",
+                quick_signup,
+                ..NewUser::default()
+            };
+            ids.push(users.create(new_user, None).await.unwrap().id);
+        }
+        let (quick, quick2, plain) = (ids[0], ids[1], ids[2]);
+        let security = async |id| users.account_security(id).await.unwrap();
+        assert_eq!(
+            security(quick).await,
+            AccountSecurity::new(PasswordOrigin::Generated, true, 0)
+        );
+        assert_eq!(
+            security(plain).await,
+            AccountSecurity::new(PasswordOrigin::Chosen, false, 0)
+        );
+
+        users.set_initial_password(quick, "mine").await.unwrap();
+        assert_eq!(security(quick).await.password, PasswordOrigin::Chosen);
+        let hash = users.password_hash(quick).await.unwrap();
+        assert_eq!(hash.as_deref(), Some("mine"));
+        let again = users.set_initial_password(quick, "other").await;
+        assert!(matches!(again, Err(IdmError::Conflict(_))), "{again:?}");
+        users.update_password(quick2, "mine").await.unwrap();
+        assert_eq!(security(quick2).await.password, PasswordOrigin::Chosen);
+
+        repos.drain_outbox().await;
+        let taken = users.rename_quick_account(quick, "plain", 2, None).await;
+        assert!(matches!(taken, Err(IdmError::Conflict(_))), "{taken:?}");
+        assert_eq!(security(quick).await.username_changes, 0, "没改成不计数");
+        for username in ["first", "second"] {
+            let renamed = users.rename_quick_account(quick, username, 2, None).await;
+            assert_eq!(renamed.unwrap().username, username);
+        }
+        assert_eq!(repos.outbox.poll_unpublished(100).await.unwrap().len(), 2);
+        assert_eq!(security(quick).await.username_changes, 2);
+        for (id, why) in [(quick, "次数用完"), (plain, "不是一键生成的")] {
+            let refused = users.rename_quick_account(id, "third", 2, None).await;
+            assert!(
+                matches!(refused, Err(IdmError::Forbidden)),
+                "{why}: {refused:?}"
+            );
+        }
+
+        users.soft_delete(quick2, None).await.unwrap();
+        let gone = users.account_security(quick2).await;
+        assert!(matches!(gone, Err(IdmError::NotFound)), "{gone:?}");
+        let gone = users.rename_quick_account(quick2, "third", 2, None).await;
+        assert!(matches!(gone, Err(IdmError::NotFound)), "{gone:?}");
+
+        let phone_user = NewPhoneUser {
+            username: "phone",
+            phone: "+8613800000001",
+        };
+        let phone_user = users
+            .create_phone_user_with_membership(phone_user, None, &[], None)
+            .await
+            .unwrap();
+        assert_eq!(
+            security(phone_user.id).await,
+            AccountSecurity::new(PasswordOrigin::Missing, false, 0)
+        );
+    }
+
     /// `set_initial_password`:没有密码的存活账号写一次;之后能按用户名查到 hash;再写 / 本来就有密码 → `Conflict`
     /// (hash 不变);不存在 / 已软删 → `NotFound`;不发事件。`update_password` 对没有密码的账号什么都不写。
     pub(crate) async fn set_initial_password_writes_only_once(repos: Repos) {
@@ -3560,6 +3781,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: Some("a@x.io"),
                     password_hash: "h1",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -3713,6 +3935,7 @@ mod idm_tenant_contract {
                         username,
                         email: None,
                         password_hash: "h",
+                        ..NewUser::default()
                     },
                     None,
                 )
@@ -3784,6 +4007,7 @@ mod idm_tenant_contract {
                     username: "alice",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -3891,6 +4115,7 @@ mod idm_tenant_contract {
                     username: "bob",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 acme.id,
                 &[],
@@ -3966,6 +4191,10 @@ mod idm_tenant_contract {
         phone_user_is_found_by_phone_and_unique,
         create_phone_user_with_membership_is_atomic,
         phone_is_reusable_after_soft_delete,
+        verified_email_is_set_kept_and_reset,
+        quick_account_tracks_password_and_renames,
+        identifier_prefers_the_email_owner,
+        phone_can_be_set_and_replaced,
         set_initial_password_writes_only_once,
         user_updated_at_tracks_users_row_writes,
         user_list_sorts_by_updated_at,
@@ -4127,6 +4356,7 @@ mod pg {
                     username: "alice",
                     email: None,
                     password_hash: "hash",
+                    ..NewUser::default()
                 },
                 Some("creator"),
             )
@@ -4157,6 +4387,7 @@ mod pg {
                     username: "anonymous",
                     email: None,
                     password_hash: "hash",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -4486,6 +4717,7 @@ mod pg {
                     username: "alice".into(),
                     email: None,
                     password: "password123".into(),
+                    ..RegisterInput::default()
                 },
                 None,
             )
@@ -4593,6 +4825,7 @@ mod pg {
                     username: "newbie",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 DEFAULT_TENANT_ID,
                 &[user_role],
@@ -4607,6 +4840,7 @@ mod pg {
                     username: "old",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -4640,6 +4874,7 @@ mod pg {
                     username: "plat",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -4673,6 +4908,7 @@ mod pg {
                     username: "other",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -4699,6 +4935,7 @@ mod pg {
                     username: "demoted",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -4753,6 +4990,7 @@ mod pg {
                     username: "paused",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )
@@ -4797,6 +5035,7 @@ mod pg {
                     username: "gone",
                     email: None,
                     password_hash: "h",
+                    ..NewUser::default()
                 },
                 None,
             )

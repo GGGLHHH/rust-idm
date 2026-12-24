@@ -12,6 +12,7 @@ pub(crate) enum Users {
     Email,
     EmailVerified,
     Phone,
+    QuickSignup,
     CreatedAt,
     CreatedBy,
     UpdatedBy,
@@ -26,6 +27,7 @@ pub(crate) enum UserPassword {
     UserId,
     PasswordHash,
     PasswordUpdatedAt,
+    Generated,
 }
 
 /// `sessions` 表。

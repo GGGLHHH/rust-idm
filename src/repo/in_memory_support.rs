@@ -42,6 +42,10 @@ pub(super) struct UserRow {
     pub(super) email_verified: bool,
     pub(super) phone: Option<String>,
     pub(super) password_hash: Option<String>,
+    /// `password_hash` 是自动生成的(镜像 `user_password.generated`)。
+    pub(super) password_generated: bool,
+    pub(super) quick_signup: bool,
+    pub(super) username_changes: u32,
     pub(super) created_at: OffsetDateTime,
     pub(super) updated_at: OffsetDateTime,
     pub(super) deleted_at: Option<OffsetDateTime>,

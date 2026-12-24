@@ -77,12 +77,12 @@ pub use input::{ChangePasswordInput, LoginInput, RegisterInput, UpdateMeInput};
 pub use login_candidates::{LoginCandidates, LoginEntry};
 pub use password_hasher::{Argon2Hasher, FakeHasher, PasswordHasher};
 pub use repo::{
-    InMemoryMemberRepo, InMemoryOutboxRepo, InMemoryRoleRepo, InMemorySessionRepo,
+    AccountSecurity, InMemoryMemberRepo, InMemoryOutboxRepo, InMemoryRoleRepo, InMemorySessionRepo,
     InMemoryTenantRepo, InMemoryUserRepo, ListPage, ListResult, MemberRepo, NewPhoneUser, NewRole,
-    NewTenant, NewUser, OutboxRecord, OutboxRepo, PgMemberRepo, PgOutboxRepo, PgRoleRepo,
-    PgSessionRepo, PgTenantRepo, PgUserRepo, Role, RoleGrant, RoleRepo, Session, SessionRepo,
-    SortDirection, TenantRepo, User, UserListFilter, UserListRow, UserRepo, UserSortBy,
-    UserWithHash,
+    NewTenant, NewUser, OutboxRecord, OutboxRepo, PasswordOrigin, PgMemberRepo, PgOutboxRepo,
+    PgRoleRepo, PgSessionRepo, PgTenantRepo, PgUserRepo, Role, RoleGrant, RoleRepo, Session,
+    SessionRepo, SortDirection, TenantRepo, User, UserListFilter, UserListRow, UserRepo,
+    UserSortBy, UserWithHash,
 };
 pub use tenant::{
     DEFAULT_TENANT_ID, MemberKey, MemberStatus, Membership, RoleScope, Tenant, TenantStatus,
