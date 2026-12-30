@@ -14,7 +14,8 @@
 2. **每个改动过 `just check && just test && just lint`**(clippy `-D warnings`,零警告;Rust 版本由 `rust-toolchain.toml` 固定)。
    动了 PG 仓储再跑 `just test-pg`。CI(`.github/workflows/ci.yml`)跑的是同一套。
 3. **仓储改动 = 内存和 PG 两个实现一起改,契约一起加**:`tests/idm_repo_conformance.rs` 的 `*_contract` 函数和
-   `idm_tenant_contract` 模块(`both_backends!` 生成两个入口)是唯一真相源,内存 / PG 各跑一遍。
+   `idm_tenant_contract` 模块、`tests/idm_repo_conformance/auth_flow_contract.rs`(登录 / 续期 / 切换 / `me` 整条流程的结果、
+   错误码和并发竞态)是唯一真相源,内存 / PG 各跑一遍(`both_backends!` 生成两个入口)。
    只断言顺序、相对关系、可见性、错误类型,**不断言绝对时间戳**(PG `now()` ≠ 内存时钟)。
    端口 trait 在 `src/repo/<端口>_repo.rs`,内存实现在 `src/repo/in_memory_<端口>_repo.rs`,PG 实现在 `src/repo/pg_<端口>_repo.rs`
    (一个仓储一个文件;几个实现共用的件在 `in_memory_support.rs` / `pg_support.rs`,表 / 列名在 `pg_schema.rs`)。
@@ -39,8 +40,11 @@
   新 claim 一律 `#[serde(default)]`,旧 token 必须还能验(有用例 `old_token_without_tenant_claims_still_verifies`)。
 - 会话带 `tenant_id`;refresh **沿用**它并重新校验成员关系 + 租户状态,失效 → `Unauthorized`,绝不换到别的租户。
   切换租户(`switch_tenant(refresh_token, MemberKey { tenant_id, user_id })`)非有效成员 → `Forbidden`。
-- refresh / 切换租户用 `SessionRepo::revoke` 的返回值做轮换闸:`false`(已被并发的另一次用掉)→ `Unauthorized`,
-  绝不分出第二个活会话。自己实现 `SessionRepo` 必须是条件更新、只有一个调用方拿到 `true`。
+- refresh / 切换租户的轮换闸是 `SessionRepo::rotate` / `switch_tenant`:同一个 refresh 并发来用只有一个成功,其余
+  `Unauthorized`,绝不分出第二个活会话。PG 各是一条语句;默认实现靠 `revoke` 的返回值(`false` = 已被别人用掉),
+  所以 `revoke` 必须是条件更新、只有一个调用方拿到 `true`。
+- `revoke_all`(改密码、登出全部)要连**正在换发**的会话一起撤:换发拿账号的共享锁、`revoke_all` 拿独占锁(PG 是 advisory lock,
+  键见 `pg_session_repo.rs` 的 `rotation_lock_key!`;内存是读写锁)。改换发的 SQL 时要留着它,而且先拿锁、再碰行。
 - 成员仓储是 `AuthService::builder(users, sessions, roles, members)` 的必填参数:多租户恒开,**不许加关闭开关 / 悄悄降级**;
   注册 = `UserRepo::create_with_membership` 一个事务。
 - 成员写操作(set_status / set_roles / touch_last_used / remove)对已软删租户一律 `NotFound`;内存会话仓储建会话时

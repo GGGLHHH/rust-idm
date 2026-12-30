@@ -114,7 +114,8 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 - **`login_with(input, choose)`**:验密同 `login`,但进哪里由消费方挑(本库不认识权限):`choose` 拿到
   `LoginCandidates { user_id, platform_roles, memberships }`(成员关系最近用过的在前),返回 `Some(LoginEntry::Tenant(id))`
   (进该租户并记 `last_used_at`)/ `Some(LoginEntry::Platform)`(平台上下文)/ `None`(→ `Forbidden`,**不建会话、不记 `last_used_at`**)。
-  挑了不在候选里的租户或刚好被并发移出 → `Forbidden`(不退回平台上下文)。baserust 的后台登录用它挑「有后台权限的租户」。
+  挑了不在候选里的租户,或挑完之后刚好不再是那里的有效成员(并发移出 / 停用、租户停用)→ `Forbidden`(不退回平台上下文)。
+  baserust 的后台登录用它挑「有后台权限的租户」。
 - **refresh**:沿用会话上的租户,重新读成员关系和租户角色;成员被移出 / 停用、租户停用 / 删除 → `Unauthorized`
   (旧会话同时作废,绝不落到别的租户)。
 - **`switch_tenant(refresh_token, MemberKey { tenant_id, user_id })`**:refresh 会话不属于 `user_id`(当前已认证身份)→ `Unauthorized`;非有效成员 → `Forbidden`(平台管理员也一样,原会话不动);成功则吊销旧会话、
@@ -129,6 +130,42 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 已发出的 access token 在过期前仍有效(成员被移出 / 租户停用的最长生效延迟 = access TTL);refresh 立即失败。
 
 ## 版本变更
+
+### 0.13.0(续期 / 切换租户 / 登录 / `me` 少走往返,撤销全部不再漏掉正在续期的会话;相对 0.12.x **破坏性**:`RoleRepo` 加了一个必须实现的方法)
+
+升级要做的:没有新迁移。只用自带内存 / PG 仓储、也**没给它们套装饰器**的,不用改代码。自己实现 `RoleRepo` 的要补
+`roles_for_users`;其余新端口方法都有默认实现(用原有方法一步步组合,行为和 0.12 一样),不用补,想要同样的效果再照下表覆盖;
+`UserRepo::list` 要支持新的排序键 `Id`(用到它才要)。套了装饰器的看表后面「不经过另外三个仓储」那一条。
+
+| 变更 | 说明 |
+|---|---|
+| `SessionRepo::rotate` / `switch_tenant` | 新方法:`AuthService::refresh` / `switch_tenant` 的原子单元。PG 各是一条 SQL:续期 6 次往返、2 次提交 → 1、1;切换 7、3 → 1、1。旧会话照旧只标记撤销、不删 |
+| `SessionRepo::enter_latest_tenant` / `enter_tenant` | 新方法:登录的原子单元,记 `last_used_at` + 建会话。PG 各是一条 SQL:`login` 5 次往返、2 次提交 → 2、1;`login_with` 6、2 → 3、1。注册、已验证的手机号 / 邮箱登录、重设密码走同一段 |
+| `MemberRepo::access_for_user` | 新方法:平台角色 + 有效成员关系一次读齐,`login_with` 用它;挑租户和签 token 用的是同一次读到的平台角色 |
+| `UserRepo::find_with_roles` | 新方法:账号 + 平台角色,`me` 从 2 次往返 → 1 |
+| `SessionRepo::revoke_all` | **修复(以前的版本都有)**:改密码、重设密码、登出全部时,正好在续期 / 切换的那个会话会漏掉 —— 撤销返回成功,它换出来的会话却能一直续下去。现在连正在换发的一起撤:PG 用按账号的 advisory lock(键是 `hashtextextended('idm.sessions:' \|\| 账号 id, 0)`),内存用读写锁。代价:PG 上它从 1 次往返变成 4 次,续期 / 切换仍是一条 SQL。滚动升级时,旧版实例全停了才算修好(旧版续期不拿这把锁) |
+| `RoleRepo::roles_for_users(user_ids)` | 新方法(**必须实现**):一次查一批人的平台角色名(`HashMap<Uuid, Vec<String>>`)。每人的口径同 `roles_for_user`(不认识的名字也在);没有平台角色的人、已注销的账号都不在里面。给「列表里标出谁持有平台角色」用,不用再按角色名各查一遍账号表。没有默认实现:原有方法看不出账号是否已注销 |
+| `UserSortBy::Id` | 新变体(枚举是 `#[non_exhaustive]`):按账号 id 排,和 cursor 是同一个键。顺序读完整张账号表用它:PG 每页一次索引范围扫描,不随翻到多深变慢;一个不漏、一个不重。别的排序键没变 |
+| `RoleRepo::roles_for_user` | 固定按名排序。以前 PG 上没有规定顺序、内存实现按授予先后;所以有多个平台角色的人,`UserView.roles` 和 token 的 `roles` 里的先后可能和以前不同 |
+| 新类型 | `NewSession`、`AccountRepos`、`IssuedSession`、`RotatedSession`、`AccountAccess`、`UserWithRoles` |
+| PG 的变长条件 | `IN ($1, $2, …)` 换成 `= ANY($1)`:SQL 文本不再随个数变,不用每种个数重新预编译。为此打开了 sea-query / sea-query-sqlx 的 `postgres-array`(不多带依赖) |
+
+- 除了上面说的平台角色先后,返回内容、错误码和判断的先后都没变(`tests/idm_repo_conformance/auth_flow_contract.rs` 先在 0.12 上
+  跑过,再改的实现)。只有下面几种故障 / 并发情形不一样。比以前严的:
+  - PG 上续期、切换、登录中途数据库出错时整条语句回滚,原会话还能用(以前续期撤掉旧会话之后出错,人就被登出了);
+  - PG 上登录 / 切换正要进的租户刚好把人停用 → 进不去(`login` 进平台上下文,`login_with` / `switch_tenant` 返回 `Forbidden`,
+    和刚好被移出时一样;以前会放进去,到下次续期才挡住);
+  - `login_with` 进租户时再确认一次还是有效成员:挑完之后那个租户刚好被停用,也是 `Forbidden`(以前会放进去)。
+
+  比以前松的只有一处:
+  - PG 上续期整条语句看的是开始那一刻的数据。它要是得等旧会话的行锁(别的事务占着这一行,最后又没撤它),等的这段时间里
+    提交的停用 / 移出 / 注销看不到,照样换出新会话,到**下次续期**才挡住(以前先撤旧会话、再现查,当场就挡)。
+- **PG 会话仓储的这几个方法直接读写同库的 `users` / `user_roles` / `tenant_members` 等表,不经过传给 `AuthService::builder` 的另外三个仓储**
+  (`find_with_roles` / `access_for_user` 同理,不经过角色仓储)。给其中任何一个套了会改写结果的装饰器的,**三个仓储各套一层**、不转发
+  合并过的方法,就会走默认实现、逐个调你的仓储:会话仓储不转发上表的 `rotate` / `switch_tenant` / `enter_latest_tenant` /
+  `enter_tenant`,账号仓储不转发 `find_with_roles`,成员仓储不转发 `access_for_user`。这时 `revoke_all` 又会漏掉正在换发的会话
+  (默认实现撤旧、建新是两步,不拿锁)。
+- 同一个账号同时登录很多次,仍然在它那一行成员关系上排队:`last_used_at` 每次登录都写,行锁要等提交落盘才放。
 
 ### 0.12.0(已验证的邮箱、绑定手机号、一键生成的账号;相对 0.11.x **破坏性**:`UserRepo` 加了五个必须实现的方法)
 
