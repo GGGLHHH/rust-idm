@@ -2,6 +2,8 @@
 //!
 //! PG 实现一律 sea-query 构建 + sqlx 执行(idm role 连接,search_path=idm)。
 //! 每个写方法自己开事务(一个原子单元 = 一个 trait 方法),领域写和 outbox 事件同事务提交。
+//! 变长的条件一律整个绑成一个数组参数(`= ANY($1)`,即 `eq_any`),不用 `IN ($1, $2, …)`:后者的 SQL 文本随个数变,
+//! 每种个数在每条连接上都要重新预编译(多一次往返),还挤占连接的语句缓存。
 //! 查询结果先读成本模块 / 各 `pg_*_repo.rs` 里私有的行结构体(`*Row`,derive `sqlx::FromRow`),再转成领域类型 ——
 //! 领域类型本身不认识 sqlx(分层由 `tests/architecture.rs` 守)。
 
@@ -97,6 +99,8 @@ pub(super) async fn resolve_role_names(
     tx: &mut Transaction<'_, Postgres>,
     role_ids: &[Uuid],
 ) -> Result<Vec<String>, IdmError> {
+    use sea_query::extension::postgres::PgExpr as _;
+
     if role_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -104,7 +108,7 @@ pub(super) async fn resolve_role_names(
     let (sql, values) = Query::select()
         .column(Roles::Name)
         .from(Roles::Table)
-        .and_where(Expr::col(Roles::Id).is_in(role_ids.iter().copied()))
+        .and_where(Expr::col(Roles::Id).eq_any(role_ids.iter().copied()))
         .and_where(Expr::col(Roles::DeletedAt).is_null())
         .order_by_expr(Expr::cust(r#""roles"."name" COLLATE "C""#), Order::Asc)
         .build_sqlx(PostgresQueryBuilder);

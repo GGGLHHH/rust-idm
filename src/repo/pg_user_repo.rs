@@ -2,6 +2,7 @@
 //! 约定(连接、事务、outbox)与共用的件见 [`pg_support`](super::pg_support)。
 
 use async_trait::async_trait;
+use sea_query::extension::postgres::PgExpr;
 use sea_query::{
     Alias, Condition, Expr, ExprTrait, NullOrdering, OnConflict, Order, PostgresQueryBuilder,
     Query, SelectStatement,
@@ -110,15 +111,13 @@ fn user_has_role_subquery(names: &[String]) -> SelectStatement {
         // 只看平台角色:迁移 0004 把 user_roles **复制**进默认租户后,老账号的 user_roles 里还留着
         // 租户作用域的行(admin / user),它们不是平台角色,不能被平台账号列表的角色筛选命中。
         .and_where(Expr::col((Roles::Table, Roles::Scope)).eq("platform"))
-        .and_where(Expr::col((Roles::Table, Roles::Name)).is_in(names.iter().cloned()));
+        .and_where(Expr::col((Roles::Table, Roles::Name)).eq_any(names.iter().cloned()));
     subquery
 }
 
 /// 把 list 过滤条件(存活 + username 模糊 + created 区间 + roles_any/none)套到 select 上。
 /// 主查询与 COUNT 查询共用,保证 total 与 rows 同一过滤口径。
 fn apply_user_filters(query: &mut SelectStatement, filter: &UserListFilter) {
-    use sea_query::extension::postgres::PgExpr as _;
-
     query.and_where(Expr::col((Users::Table, Users::DeletedAt)).is_null());
     if let Some(username) = &filter.username {
         // 转义 LIKE 元字符(\ % _),让用户输入按字面子串匹配,与内存 `contains` 对齐。
@@ -527,7 +526,7 @@ impl UserRepo for PgUserRepo {
     #[tracing::instrument(name = "pg.users.find_by_ids", skip_all)]
     async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<User>, IdmError> {
         if ids.is_empty() {
-            return Ok(Vec::new()); // 空集省一次查询,也避开空 IN ()
+            return Ok(Vec::new()); // 空集省一次查询
         }
         let (sql, values) = Query::select()
             .columns([
@@ -540,7 +539,7 @@ impl UserRepo for PgUserRepo {
                 Users::UpdatedAt,
             ])
             .from(Users::Table)
-            .and_where(Expr::col(Users::Id).is_in(ids.iter().copied()))
+            .and_where(Expr::col(Users::Id).eq_any(ids.iter().copied()))
             .and_where(Expr::col(Users::DeletedAt).is_null())
             .build_sqlx(PostgresQueryBuilder);
         let rows: Vec<UserRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)

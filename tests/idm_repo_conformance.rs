@@ -4178,6 +4178,124 @@ mod idm_tenant_contract {
         );
     }
 
+    /// 收一串 id / 角色名的方法,不管给几个都只按集合匹配:0 个、1 个、几个、上百个,夹着不存在的。
+    /// 覆盖 `find_by_ids`、列表的 `roles_any` / `roles_none`、`set_roles` 事件里的角色名、`mark_published`。
+    pub(crate) async fn lists_of_any_length_match_as_sets(repos: Repos) {
+        let mut role_ids: Vec<Uuid> = Vec::new();
+        for name in ["alpha", "beta", "gamma"] {
+            let role = NewRole {
+                name,
+                display_name: name,
+                scope: RoleScope::Platform,
+            };
+            role_ids.push(repos.roles.upsert(role, None).await.unwrap());
+        }
+        // 0~119 号账号,角色按 编号 % 4 发:0 没有、1 alpha、2 beta、3 三个都有
+        let mut user_ids: Vec<Uuid> = Vec::new();
+        for index in 0..120 {
+            let username = format!("user{index:03}");
+            let new_user = NewUser {
+                username: &username,
+                password_hash: "h",
+                ..NewUser::default()
+            };
+            let granted: &[Uuid] = match index % 4 {
+                0 => &[],
+                1 => &role_ids[..1],
+                2 => &role_ids[1..2],
+                _ => &role_ids,
+            };
+            let user = repos.users.create_with_roles(new_user, granted, None);
+            user_ids.push(user.await.unwrap().id);
+        }
+        repos.users.soft_delete(user_ids[7], None).await.unwrap();
+
+        for count in [0, 1, 2, 7, 8, 120] {
+            let mut wanted = user_ids[..count].to_vec();
+            wanted.push(Uuid::now_v7()); // 不存在的不算
+            let found = repos.users.find_by_ids(&wanted).await.unwrap();
+            let mut found: Vec<Uuid> = found.iter().map(|user| user.id).collect();
+            found.sort_unstable();
+            let mut expected = user_ids[..count].to_vec();
+            expected.retain(|id| *id != user_ids[7]);
+            assert_eq!(found, expected, "find_by_ids 给 {count} 个");
+        }
+
+        let list = |any: &[&str], none: &[&str]| {
+            let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+            let filter = UserListFilter {
+                roles_any: owned(any),
+                roles_none: owned(none),
+                ..UserListFilter::default()
+            };
+            let users = &repos.users;
+            async move {
+                let page = ListPage::Offset {
+                    offset: 0,
+                    limit: 3,
+                    with_total: true,
+                };
+                let (sort_by, direction) = (UserSortBy::Username, SortDirection::Ascending);
+                let listed = users.list(&filter, sort_by, direction, &page).await;
+                let listed = listed.unwrap();
+                let names: Vec<String> = listed.rows.into_iter().map(|row| row.username).collect();
+                (names.join(" "), listed.total.unwrap())
+            }
+        };
+        // 每种角色组合各 30 个,编号 7 的(三个角色都有)已注销
+        let cases: [(&[&str], &[&str], &str, u64); 9] = [
+            (&[], &[], "user000 user001 user002", 119),
+            (&["alpha"], &[], "user001 user003 user005", 59),
+            (&["alpha", "beta"], &[], "user001 user002 user003", 89),
+            (&["nobody", "gamma"], &[], "user003 user011 user015", 29),
+            (&["nobody"], &[], "", 0),
+            (&[], &["alpha"], "user000 user002 user004", 60),
+            (&[], &["alpha", "beta"], "user000 user004 user008", 30),
+            (&[], &["nobody"], "user000 user001 user002", 119),
+            (
+                &["beta"],
+                &["alpha", "gamma"],
+                "user002 user006 user010",
+                30,
+            ),
+        ];
+        for (any, none, names, total) in cases {
+            assert_eq!(
+                list(any, none).await,
+                (names.to_owned(), total),
+                "roles_any = {any:?}, roles_none = {none:?}"
+            );
+        }
+
+        // 事件里的角色名按名排序,和给的顺序无关
+        repos.drain_outbox().await;
+        let reversed: Vec<Uuid> = role_ids.iter().rev().copied().collect();
+        for granted in [&reversed[..], &reversed[..1], &[]] {
+            let written = repos.roles.set_roles(user_ids[0], granted, None).await;
+            written.unwrap();
+        }
+        let events = repos.outbox.poll_unpublished(100).await.unwrap();
+        let names: Vec<&Value> = events.iter().map(|row| &row.payload["roles"]).collect();
+        assert_eq!(
+            names,
+            [
+                &serde_json::json!(["alpha", "beta", "gamma"]),
+                &serde_json::json!(["gamma"]),
+                &serde_json::json!([]),
+            ]
+        );
+
+        // 标记发布:给几个标几个,别的还在
+        let ids: Vec<i64> = events.iter().map(|row| row.id).collect();
+        repos.outbox.mark_published(&[]).await.unwrap();
+        repos.outbox.mark_published(&ids[..1]).await.unwrap();
+        let pending = repos.outbox.poll_unpublished(100).await.unwrap();
+        let pending: Vec<i64> = pending.iter().map(|row| row.id).collect();
+        assert_eq!(pending, ids[1..]);
+        repos.outbox.mark_published(&ids).await.unwrap();
+        assert!(repos.outbox.poll_unpublished(100).await.unwrap().is_empty());
+    }
+
     both_backends!(
         Repos:
         add_member_then_memberships_for_user_lists_it,
@@ -4205,6 +4323,7 @@ mod idm_tenant_contract {
         user_updated_at_tracks_users_row_writes,
         user_list_sorts_by_updated_at,
         membership_times_are_read_back,
+        lists_of_any_length_match_as_sets,
     );
 }
 

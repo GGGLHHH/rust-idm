@@ -78,13 +78,15 @@ impl OutboxRepo for PgOutboxRepo {
 
     #[tracing::instrument(name = "pg.outbox.mark_published", skip_all)]
     async fn mark_published(&self, ids: &[i64]) -> Result<(), IdmError> {
+        use sea_query::extension::postgres::PgExpr as _;
+
         if ids.is_empty() {
             return Ok(()); // 空集省一次 UPDATE(同 find_by_ids 的空集短路)
         }
         let (sql, values) = Query::update()
             .table(Outbox::Table)
             .value(Outbox::PublishedAt, OffsetDateTime::now_utc())
-            .and_where(Expr::col(Outbox::Id).is_in(ids.iter().copied()))
+            .and_where(Expr::col(Outbox::Id).eq_any(ids.iter().copied()))
             .build_sqlx(PostgresQueryBuilder);
         sqlx::query_with(AssertSqlSafe(sql), values)
             .execute(&self.pool)

@@ -259,7 +259,7 @@ pub trait UserRepo: Send + Sync {
     async fn find_by_id(&self, id: Uuid) -> Result<User, IdmError>;
 
     /// 按 id **批量**查存活用户(跨模块富化的根原语:如 widget 列表补 created_by 的 username)。
-    /// 一条 SQL(`WHERE id IN ...`)解 N+1;查不到的 id 不在结果里(交调用方降级)。
+    /// 一条 SQL(`WHERE id = ANY($1)`)解 N+1;查不到的 id 不在结果里(交调用方降级)。
     async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<User>, IdmError>;
 
     /// **全量更新** username / email(PUT 语义:都替换;`email = None` 即清空)。
