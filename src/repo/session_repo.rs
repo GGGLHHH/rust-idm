@@ -53,11 +53,10 @@ pub struct NewSession<'fields> {
     pub verified_password: Option<&'fields str>,
 }
 
-/// 手写 `Debug`:密码 hash 不进日志。
+/// 手写 `Debug`:两个 hash 都不进日志。
 impl fmt::Debug for NewSession<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NewSession")
-            .field("token_hash", &self.token_hash)
             .field("expires_at", &self.expires_at)
             .field("by", &self.by)
             .finish_non_exhaustive()
@@ -232,6 +231,9 @@ pub trait SessionRepo: Send + Sync {
     /// `new_session` 带着 [`verified_password`](NewSession::verified_password) 时,**建会话的同时再核对一次**:密码已经不是
     /// 那一份(验完之后刚好被改掉),或者账号已注销 → `InvalidCredentials(BadPassword)`,什么都不写。验密码要几十毫秒,不核对
     /// 的话,拿旧密码登录的人只要赶在这个空当里,改密码就赶不走他。不带的不核对、也不看账号是否存活:调用方刚确认过身份。
+    ///
+    /// 「账号已注销」这一条是**尽力而为**:正好和注销同时发生时,PG 上仍可能建出一个会话。它续不了期([`Self::rotate`] 要求账号
+    /// 存活),最多活到 access token 过期。
     async fn enter_latest_tenant(
         &self,
         user_id: Uuid,

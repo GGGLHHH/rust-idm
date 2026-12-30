@@ -36,7 +36,8 @@ use crate::idm_error::{CredentialFailure, IdmError};
 use crate::tenant::{MemberKey, Membership};
 
 /// 登录语句的开头:`permitted` 有一行 = 放行。不凭密码的(`$password_hash` 是 null)总有;凭密码的,账号还在、密码还是那一份才有,
-/// 同时锁住密码那一行直到提交(为什么见模块说明)。后面的每一步都要从它往下接,没放行就一行都不写。
+/// 同时锁住密码那一行直到提交(为什么见模块说明)。账号那一行不锁、只看快照:正好在注销的可能漏过去,那样的会话续不了期。
+/// 后面的每一步都要从它往下接,没放行就一行都不写。
 macro_rules! permitted {
     ($user_id:literal, $password_hash:literal) => {
         concat!(

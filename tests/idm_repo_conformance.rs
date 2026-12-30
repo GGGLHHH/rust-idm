@@ -4530,8 +4530,9 @@ mod idm_tenant_contract {
             assert_eq!(used_at().await, before, "{case}");
         };
 
-        let debugged = NewSession::new("t", now, None).with_verified_password("secret-hash");
-        assert!(!format!("{debugged:?}").contains("secret-hash"), "不进日志");
+        let debugged =
+            NewSession::new("token-hash", now, None).with_verified_password("password-hash");
+        assert!(!format!("{debugged:?}").contains("-hash"), "不进日志");
 
         assert_refused("没有密码", without_password, "h").await;
         assert_refused("不是那一份", alice, "another-hash").await;

@@ -197,3 +197,71 @@ impl SessionRepo for InMemorySessionRepo {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::time::Duration as StdDuration;
+
+    use time::Duration;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::repo::{InMemoryMemberRepo, InMemoryRoleRepo, NewUser, UserRepo};
+    use crate::tenant::DEFAULT_TENANT_ID;
+
+    /// `task` 等在锁上,没有往下走。
+    async fn assert_waits<T>(name: &str, task: impl Future<Output = T>) {
+        let finished = timeout(StdDuration::from_millis(20), task).await.is_ok();
+        assert!(!finished, "{name} 没有等锁");
+    }
+
+    /// 建会话的每条路都和 `revoke_all` 互斥:少一条,撤销全部就会漏掉从那条路正在建的会话。
+    #[tokio::test]
+    async fn every_way_to_issue_a_session_waits_for_revoke_all() {
+        let users = InMemoryUserRepo::new();
+        let sessions = InMemorySessionRepo::new_shared_with(&users);
+        let roles = InMemoryRoleRepo::new_shared_with(&users);
+        let members = InMemoryMemberRepo::new_shared_with(&users);
+        let new_user = NewUser {
+            username: "alice",
+            password_hash: "hash",
+            ..NewUser::default()
+        };
+        let user_id = users.create(new_user, None).await.unwrap().id;
+        let member = MemberKey {
+            tenant_id: DEFAULT_TENANT_ID,
+            user_id,
+        };
+        let repos = AccountRepos::new(&users, &roles, &members);
+        let now = OffsetDateTime::now_utc();
+        let new_session = NewSession::new("new", now + Duration::hours(1), None);
+
+        let revoking = sessions.issuing.write().await;
+        assert_waits(
+            "enter_latest_tenant",
+            sessions.enter_latest_tenant(user_id, new_session, repos),
+        )
+        .await;
+        assert_waits(
+            "enter_tenant",
+            sessions.enter_tenant(member, new_session, repos),
+        )
+        .await;
+        assert_waits(
+            "enter_platform",
+            sessions.enter_platform(user_id, new_session, repos),
+        )
+        .await;
+        assert_waits("rotate", sessions.rotate("old", now, new_session, repos)).await;
+        assert_waits(
+            "switch_tenant",
+            sessions.switch_tenant("old", now, member, new_session, repos),
+        )
+        .await;
+        drop(revoking);
+
+        let _issuing = sessions.issuing.read().await;
+        assert_waits("revoke_all", sessions.revoke_all(user_id, None)).await;
+    }
+}
