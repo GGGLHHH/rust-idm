@@ -45,6 +45,9 @@
   所以 `revoke` 必须是条件更新、只有一个调用方拿到 `true`。
 - `revoke_all`(改密码、登出全部)要连**正在换发**的会话一起撤:换发拿账号的共享锁、`revoke_all` 拿独占锁(PG 是 advisory lock,
   键见 `pg_session_repo.rs` 的 `rotation_lock_key!`;内存是读写锁)。改换发的 SQL 时要留着它,而且先拿锁、再碰行。
+- **凭密码建会话的都要带上刚验过的 hash**(`NewSession::with_verified_password`):验密码要几十毫秒,这期间改了密码,`revoke_all` 撤不到
+  还没建好的会话。PG 的三条 `enter_*` 语句都以 `permitted!` 开头(锁住密码那一行再核对),后面的每一步都从它往下接;必须是
+  `for share`,`for key share` 挡不住改 hash。新加密码登录的路时照做。
 - 成员仓储是 `AuthService::builder(users, sessions, roles, members)` 的必填参数:多租户恒开,**不许加关闭开关 / 悄悄降级**;
   注册 = `UserRepo::create_with_membership` 一个事务。
 - 成员写操作(set_status / set_roles / touch_last_used / remove)对已软删租户一律 `NotFound`;内存会话仓储建会话时
