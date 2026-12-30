@@ -1,18 +1,114 @@
 //! [`SessionRepo`] 的 Postgres 实现(sessions)—— sea-query 构建 + sqlx 执行。
 //! 约定(连接、事务、outbox)与共用的件见 [`pg_support`](super::pg_support)。
+//!
+//! 换发会话(`rotate` / `switch_tenant`)各是**一条语句**:几步写在同一条 SQL 的 `with` 里,后一步从前一步的
+//! `returning` 取行 —— 前一步没改到行,后一步就什么都不做。一次往返、一次提交,行锁只从改到那一行持到提交。
+//! 几步共用语句开始时的快照,而改行时 PG 会等并发事务提交、再按最新的行重新判断 `where`:两个请求抢同一个会话,
+//! 后到的看到它已撤销、改到 0 行。
 
 use async_trait::async_trait;
 use sea_query::{Expr, ExprTrait, PostgresQueryBuilder, Query};
 use sea_query_sqlx::SqlxBinder;
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::postgres::PgRow;
+use sqlx::{AssertSqlSafe, FromRow, PgPool, Row};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::pg_schema::Sessions;
 use super::pg_support;
-use super::session_repo::{Session, SessionRepo};
+use super::pg_support::MembershipRow;
+use super::session_repo::{
+    AccountRepos, IssuedSession, NewSession, RotatedSession, Session, SessionRepo,
+};
+use super::user_repo::User;
 use crate::idm_error::IdmError;
-use crate::tenant::MemberKey;
+use crate::tenant::{MemberKey, Membership};
+
+/// 会话主人的身份:账号(`u`)、平台角色、成员关系(`m` / `t`)。读回见 [`IdentityRow`]。
+macro_rules! identity_columns {
+    () => {
+        concat!(
+            "u.id as account_id, u.username, u.email, u.email_verified, u.phone,
+       u.created_at as account_created_at, u.updated_at as account_updated_at,
+       ",
+            pg_support::platform_roles!("u.id"),
+            " as platform_roles,
+       ",
+            pg_support::membership_columns!()
+        )
+    };
+}
+
+/// 续期:撤销旧会话 → 读主人的身份 → 账号还在、成员关系还有效才建新会话。没有活跃会话 → 0 行。
+/// `$1` 旧 token hash,`$2` 判断过期的时刻,`$3` 撤销时刻,`$4` 新会话 id,`$5` 新 token hash,`$6` 新会话到期时刻,`$7` 审计主体。
+const ROTATE: &str = concat!(
+    r#"with consumed as (
+  update sessions set revoked_at = $3
+   where token_hash = $1 and revoked_at is null and expires_at > $2
+  returning user_id as owner_id, tenant_id as session_tenant_id
+), identity as (
+  select consumed.session_tenant_id, "#,
+    identity_columns!(),
+    r#"
+    from consumed
+    left join users u on u.id = consumed.owner_id and u.deleted_at is null
+    left join (tenant_members m join tenants t on t.id = m.tenant_id and t.deleted_at is null)
+      on m.tenant_id = consumed.session_tenant_id and m.user_id = consumed.owner_id
+), issued as (
+  insert into sessions (id, user_id, tenant_id, token_hash, expires_at, created_by, updated_by)
+  select $4, account_id, session_tenant_id, $5, $6, $7, $7
+    from identity
+   where account_id is not null
+     and (session_tenant_id is null or (member_status = 'active' and status = 'active'))
+  returning id
+)
+select identity.*, exists (select 1 from issued) as issued from identity"#
+);
+
+/// 切换租户:查会话和主人的身份 → 全部有效才记 `last_used_at` → 撤销旧会话 → 建新会话。没有活跃会话 → 0 行。
+/// `entered` 里对 `tenant_members.status` 的判断看着和 `identity` 重复,其实不是:改行要等并发事务,等到之后按**最新的**
+/// 成员行再判断一次,这期间刚被停用就改到 0 行。
+/// `$1` 旧 token hash,`$2` 判断过期的时刻,`$3` 目标租户,`$4` 调用方的账号,`$5` 现在(`last_used_at` 和撤销时刻),
+/// `$6` 新会话 id,`$7` 新 token hash,`$8` 新会话到期时刻,`$9` 审计主体。
+///
+/// 撤旧会话按 `token_hash` 找,不按前面查到的 id 连:按 id 连,规划器要去探主键的两端,保留期清理之后、vacuum 之前
+/// 每次规划多读一两百页。
+const SWITCH_TENANT: &str = concat!(
+    r#"with active as (
+  select user_id as owner_id
+    from sessions
+   where token_hash = $1 and revoked_at is null and expires_at > $2
+), identity as (
+  select active.owner_id, "#,
+    identity_columns!(),
+    r#"
+    from active
+    left join users u on u.id = active.owner_id and u.deleted_at is null
+    left join (tenant_members m join tenants t on t.id = m.tenant_id and t.deleted_at is null)
+      on m.tenant_id = $3 and m.user_id = $4
+), entered as (
+  update tenant_members set last_used_at = $5
+    from identity
+   where identity.owner_id = $4 and identity.account_id is not null
+     and identity.member_status = 'active' and identity.status = 'active'
+     and tenant_members.tenant_id = $3 and tenant_members.user_id = $4
+     and tenant_members.status = 'active'
+  returning tenant_members.tenant_id
+), consumed as (
+  update sessions set revoked_at = $5
+    from entered
+   where sessions.token_hash = $1 and sessions.revoked_at is null
+  returning sessions.id
+), issued as (
+  insert into sessions (id, user_id, tenant_id, token_hash, expires_at, created_by, updated_by)
+  select $6, $4, $3, $7, $8, $9, $9 from consumed
+  returning id
+)
+select identity.*,
+       exists (select 1 from entered) as entered,
+       exists (select 1 from issued) as issued
+  from identity"#
+);
 
 /// `sessions` 表的读回行(`find_active` 用),转 [`Session`]。
 #[derive(sqlx::FromRow)]
@@ -30,6 +126,71 @@ impl From<SessionRow> for Session {
             tenant_id: row.tenant_id,
         }
     }
+}
+
+/// 会话主人的账号列(`identity_columns!` 里和成员关系重名的改了名),转 [`User`]。
+#[derive(sqlx::FromRow)]
+struct AccountRow {
+    account_id: Uuid,
+    username: String,
+    email: Option<String>,
+    email_verified: bool,
+    phone: Option<String>,
+    account_created_at: OffsetDateTime,
+    account_updated_at: OffsetDateTime,
+}
+
+impl From<AccountRow> for User {
+    fn from(row: AccountRow) -> Self {
+        User {
+            id: row.account_id,
+            username: row.username,
+            email: row.email,
+            email_verified: row.email_verified,
+            phone: row.phone,
+            created_at: row.account_created_at,
+            updated_at: row.account_updated_at,
+        }
+    }
+}
+
+/// `identity_columns!` 的读回。账号和成员关系都是左连出来的:账号已注销 / 不是成员 / 租户已删时那一半全是空列 → `None`。
+struct IdentityRow {
+    account: Option<AccountRow>,
+    platform_roles: Vec<String>,
+    membership: Option<MembershipRow>,
+}
+
+impl FromRow<'_, PgRow> for IdentityRow {
+    fn from_row(row: &PgRow) -> sqlx::Result<Self> {
+        let account_id: Option<Uuid> = row.try_get("account_id")?;
+        let member_status: Option<&str> = row.try_get("member_status")?;
+        Ok(Self {
+            account: account_id.map(|_| AccountRow::from_row(row)).transpose()?,
+            platform_roles: row.try_get("platform_roles")?,
+            membership: member_status
+                .map(|_| MembershipRow::from_row(row))
+                .transpose()?,
+        })
+    }
+}
+
+/// [`ROTATE`] 的读回行。
+#[derive(sqlx::FromRow)]
+struct RotationRow {
+    #[sqlx(flatten)]
+    identity: IdentityRow,
+    issued: bool,
+}
+
+/// [`SWITCH_TENANT`] 的读回行。
+#[derive(sqlx::FromRow)]
+struct SwitchRow {
+    owner_id: Uuid,
+    #[sqlx(flatten)]
+    identity: IdentityRow,
+    entered: bool,
+    issued: bool,
 }
 
 /// 会话仓储的 Postgres 实现。连接池的 role 须以 idm schema 为 search_path。
@@ -124,6 +285,99 @@ impl SessionRepo for PgSessionRepo {
             .await
             .map_err(|e| IdmError::Internal(e.into()))?;
         Ok(result.rows_affected() == 1)
+    }
+
+    #[tracing::instrument(name = "pg.sessions.rotate", skip_all)]
+    async fn rotate(
+        &self,
+        token_hash: &str,
+        now: OffsetDateTime,
+        next: NewSession<'_>,
+        _repos: AccountRepos<'_>,
+    ) -> Result<RotatedSession, IdmError> {
+        let id = Uuid::now_v7();
+        let row: Option<RotationRow> = sqlx::query_as(ROTATE)
+            .bind(token_hash)
+            .bind(now)
+            .bind(OffsetDateTime::now_utc())
+            .bind(id)
+            .bind(next.token_hash)
+            .bind(next.expires_at)
+            .bind(next.by)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(pg_support::map_fk_not_found)?;
+        // 判断顺序见端口文档;走到这里旧会话都已撤销(语句已提交)。
+        let RotationRow { identity, issued } = row.ok_or(IdmError::Unauthorized)?;
+        let user = User::from(identity.account.ok_or(IdmError::NotFound)?);
+        if !issued {
+            return Err(IdmError::Unauthorized); // 账号还在而没建出来 = 成员关系失效
+        }
+        let membership: Option<Membership> =
+            identity.membership.map(Membership::try_from).transpose()?;
+        let session = Session {
+            id,
+            user_id: user.id,
+            tenant_id: membership.as_ref().map(|membership| membership.tenant.id),
+        };
+        Ok(RotatedSession::new(
+            user,
+            IssuedSession::new(session, identity.platform_roles, membership),
+        ))
+    }
+
+    #[tracing::instrument(name = "pg.sessions.switch_tenant", skip_all)]
+    async fn switch_tenant(
+        &self,
+        token_hash: &str,
+        now: OffsetDateTime,
+        member: MemberKey,
+        next: NewSession<'_>,
+        _repos: AccountRepos<'_>,
+    ) -> Result<RotatedSession, IdmError> {
+        let id = Uuid::now_v7();
+        let row: Option<SwitchRow> = sqlx::query_as(SWITCH_TENANT)
+            .bind(token_hash)
+            .bind(now)
+            .bind(member.tenant_id)
+            .bind(member.user_id)
+            .bind(OffsetDateTime::now_utc())
+            .bind(id)
+            .bind(next.token_hash)
+            .bind(next.expires_at)
+            .bind(next.by)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(pg_support::map_fk_not_found)?;
+        // 判断顺序见端口文档。前四条不过时语句什么都没改。
+        let row = row.ok_or(IdmError::Unauthorized)?;
+        if row.owner_id != member.user_id {
+            return Err(IdmError::Unauthorized);
+        }
+        let membership: Option<Membership> = row
+            .identity
+            .membership
+            .map(Membership::try_from)
+            .transpose()?;
+        let membership = membership
+            .filter(Membership::is_effective)
+            .ok_or(IdmError::Forbidden)?;
+        let user = User::from(row.identity.account.ok_or(IdmError::NotFound)?);
+        if !row.entered {
+            return Err(IdmError::Forbidden); // 等行锁期间被移出 / 停用了
+        }
+        if !row.issued {
+            return Err(IdmError::Unauthorized); // 等行锁期间会话被用掉了
+        }
+        let session = Session {
+            id,
+            user_id: user.id,
+            tenant_id: Some(member.tenant_id),
+        };
+        Ok(RotatedSession::new(
+            user,
+            IssuedSession::new(session, row.identity.platform_roles, Some(membership)),
+        ))
     }
 
     #[tracing::instrument(name = "pg.sessions.revoke_all", skip_all)]

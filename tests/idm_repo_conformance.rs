@@ -9,10 +9,10 @@
 use std::collections::HashMap;
 
 use idm::{
-    AccountSecurity, DEFAULT_TENANT_ID, IdmError, ListPage, ListResult, MemberKey, MemberRepo,
-    MemberStatus, Membership, NewPhoneUser, NewRole, NewTenant, NewUser, OutboxRecord, OutboxRepo,
-    PasswordOrigin, RoleGrant, RoleRepo, RoleScope, SessionRepo, SortDirection, TenantRepo,
-    TenantStatus, UserListFilter, UserListRow, UserRepo, UserSortBy,
+    AccountRepos, AccountSecurity, DEFAULT_TENANT_ID, IdmError, ListPage, ListResult, MemberKey,
+    MemberRepo, MemberStatus, Membership, NewPhoneUser, NewRole, NewSession, NewTenant, NewUser,
+    OutboxRecord, OutboxRepo, PasswordOrigin, RoleGrant, RoleRepo, RoleScope, SessionRepo,
+    SortDirection, TenantRepo, TenantStatus, UserListFilter, UserListRow, UserRepo, UserSortBy,
 };
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
@@ -4180,6 +4180,143 @@ mod idm_tenant_contract {
         );
     }
 
+    /// 换发会话的三个旁仓储。
+    fn account_repos(repos: &Repos) -> AccountRepos<'_> {
+        AccountRepos::new(&repos.users, &repos.roles, &repos.members)
+    }
+
+    /// 一个有平台角色、在两个租户里各有租户角色的账号;返回 (账号, [两个租户])。
+    async fn account_in_two_tenants(repos: &Repos) -> (Uuid, [Uuid; 2]) {
+        let role = |name: &'static str, scope: RoleScope| {
+            let role = NewRole {
+                name,
+                display_name: name,
+                scope,
+            };
+            repos.roles.upsert(role, None)
+        };
+        let operator = role("operator", RoleScope::Platform).await.unwrap();
+        let auditor = role("auditor", RoleScope::Platform).await.unwrap();
+        let admin = role("t_admin", RoleScope::Tenant).await.unwrap();
+        let member = role("t_member", RoleScope::Tenant).await.unwrap();
+        let new_user = NewUser {
+            username: "alice",
+            email: Some("alice@x.io"),
+            password_hash: "h",
+            ..NewUser::default()
+        };
+        let platform_roles = [operator, auditor];
+        let alice = repos
+            .users
+            .create_with_roles(new_user, &platform_roles, None)
+            .await
+            .unwrap()
+            .id;
+        let mut tenant_ids: Vec<Uuid> = Vec::new();
+        for (slug, role_ids) in [("acme", vec![member, admin]), ("beta", vec![member])] {
+            let fields = NewTenant { slug, name: slug };
+            let tenant_id = repos.tenants.create(fields, None).await.unwrap().id;
+            let key = MemberKey {
+                tenant_id,
+                user_id: alice,
+            };
+            repos.members.add(key, &role_ids, None).await.unwrap();
+            tenant_ids.push(tenant_id);
+        }
+        (alice, tenant_ids.try_into().unwrap())
+    }
+
+    /// `rotate` 交回的就是各仓储读得到的那些:主人、平台角色、会话租户的成员关系;新会话同租户,旧的用掉。到期的判断按传入的
+    /// `now`(等于 `expires_at` 算到期),没到期就还能用。
+    pub(crate) async fn rotate_hands_back_the_identity_it_read(repos: Repos) {
+        let (alice, [acme, _beta]) = account_in_two_tenants(&repos).await;
+        let in_acme = MemberKey {
+            tenant_id: acme,
+            user_id: alice,
+        };
+        repos.members.touch_last_used(in_acme).await.unwrap();
+        let sessions = &repos.sessions;
+        let now = OffsetDateTime::now_utc();
+        let expires_at = now + Duration::hours(1);
+        for (tenant_id, old, new) in [(Some(acme), "a1", "a2"), (None, "p1", "p2")] {
+            let created = sessions.create(alice, tenant_id, old, expires_at, None);
+            let created = created.await.unwrap();
+            let next = NewSession::new(new, expires_at + Duration::hours(1), Some("rotator"));
+
+            let at_expiry = sessions
+                .rotate(old, expires_at, next, account_repos(&repos))
+                .await;
+            assert!(
+                matches!(at_expiry, Err(IdmError::Unauthorized)),
+                "{at_expiry:?}"
+            );
+            let rotated = sessions
+                .rotate(old, now, next, account_repos(&repos))
+                .await
+                .unwrap();
+            assert_eq!(rotated.user, repos.users.find_by_id(alice).await.unwrap());
+            let issued = rotated.issued;
+            assert_eq!(issued.platform_roles, ["auditor", "operator"]);
+            let membership = match tenant_id {
+                Some(_) => repos.members.get(in_acme).await.unwrap(),
+                None => None,
+            };
+            assert_eq!(issued.membership, membership);
+            assert_ne!(issued.session.id, created.id);
+            assert_eq!(issued.session.user_id, alice);
+            assert_eq!(issued.session.tenant_id, tenant_id);
+
+            assert_eq!(sessions.find_active(old, now).await.unwrap(), None);
+            let found = sessions.find_active(new, expires_at).await.unwrap();
+            assert_eq!(found, Some(issued.session), "按新的到期时刻有效");
+            let again = sessions.rotate(old, now, next, account_repos(&repos)).await;
+            assert!(matches!(again, Err(IdmError::Unauthorized)), "{again:?}");
+        }
+    }
+
+    /// `switch_tenant` 交回的同上,成员关系是目标租户的、`last_used_at` 是切换之前的值;切换之后才记上。
+    pub(crate) async fn switch_tenant_hands_back_the_identity_it_read(repos: Repos) {
+        let (alice, [acme, beta]) = account_in_two_tenants(&repos).await;
+        let in_beta = MemberKey {
+            tenant_id: beta,
+            user_id: alice,
+        };
+        let sessions = &repos.sessions;
+        let now = OffsetDateTime::now_utc();
+        let expires_at = now + Duration::hours(1);
+        let old = sessions.create(alice, Some(acme), "old", expires_at, None);
+        let old = old.await.unwrap();
+        let next = NewSession::new("new", expires_at, None);
+        let before = repos.members.get(in_beta).await.unwrap().unwrap();
+        assert_eq!(before.last_used_at, None);
+
+        let at_expiry = sessions
+            .switch_tenant("old", expires_at, in_beta, next, account_repos(&repos))
+            .await;
+        assert!(
+            matches!(at_expiry, Err(IdmError::Unauthorized)),
+            "{at_expiry:?}"
+        );
+        let switched = sessions
+            .switch_tenant("old", now, in_beta, next, account_repos(&repos))
+            .await
+            .unwrap();
+        assert_eq!(switched.user, repos.users.find_by_id(alice).await.unwrap());
+        let issued = switched.issued;
+        assert_eq!(issued.platform_roles, ["auditor", "operator"]);
+        assert_eq!(issued.membership, Some(before));
+        assert_ne!(issued.session.id, old.id);
+        assert_eq!(issued.session.user_id, alice);
+        assert_eq!(issued.session.tenant_id, Some(beta));
+        let after = repos.members.get(in_beta).await.unwrap().unwrap();
+        assert!(after.last_used_at.is_some());
+        assert_eq!(after.roles, ["t_member"]);
+
+        assert_eq!(sessions.find_active("old", now).await.unwrap(), None);
+        let found = sessions.find_active("new", now).await.unwrap();
+        assert_eq!(found, Some(issued.session));
+    }
+
     /// `find_with_roles` = `find_by_id` + `roles_for_user`,一次读齐:账号各列一致、角色只算平台作用域并按名排序、
     /// 没有角色为空;不存在 / 已注销 → `NotFound`(哪怕还留着角色授予)。
     pub(crate) async fn find_with_roles_reads_user_and_platform_roles(repos: Repos) {
@@ -4589,6 +4726,8 @@ mod idm_tenant_contract {
         user_list_sorts_by_id,
         roles_for_users_matches_roles_for_user,
         find_with_roles_reads_user_and_platform_roles,
+        rotate_hands_back_the_identity_it_read,
+        switch_tenant_hands_back_the_identity_it_read,
     );
 }
 

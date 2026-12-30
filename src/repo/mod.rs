@@ -52,7 +52,9 @@ pub use pg_session_repo::PgSessionRepo;
 pub use pg_tenant_repo::PgTenantRepo;
 pub use pg_user_repo::PgUserRepo;
 pub use role_repo::{NewRole, Role, RoleGrant, RoleRepo};
-pub use session_repo::{Session, SessionRepo};
+pub use session_repo::{
+    AccountRepos, IssuedSession, NewSession, RotatedSession, Session, SessionRepo,
+};
 pub use tenant_repo::{NewTenant, TenantRepo};
 pub use user_repo::{
     AccountSecurity, NewPhoneUser, NewUser, PasswordOrigin, User, UserListFilter, UserListRow,

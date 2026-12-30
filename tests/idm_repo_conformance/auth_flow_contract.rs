@@ -1191,6 +1191,31 @@ mod pg_only {
         Ok(())
     }
 
+    /// 目标租户刚好把人停用 → `Forbidden`,原会话不动(停用在前,切换就进不去)。
+    #[sqlx::test(migrations = false)]
+    async fn switch_racing_a_member_deactivation(pool: PgPool) -> sqlx::Result<()> {
+        let flow = flow_on(&pool).await;
+        let alice = flow.account("alice").await;
+        let acme = flow.tenant("acme").await;
+        flow.join(DEFAULT_TENANT_ID, alice, &[]).await;
+        flow.join(acme, alice, &[]).await;
+        let outcome = flow.login("alice").await;
+        let racer = Arc::clone(&flow);
+        let refresh_token = outcome.refresh_token.clone();
+        let switch = async move {
+            let member = key(acme, alice);
+            racer.service.switch_tenant(&refresh_token, member).await
+        };
+        let deactivate = "update tenant_members set status = 'inactive' where tenant_id = $1";
+        let (deactivation, switch) = start_behind(&pool, deactivate, acme, switch).await;
+        deactivation.commit().await?;
+        assert_fails!(switch.await.expect("切换任务"), IdmError::Forbidden);
+        assert_eq!(flow.last_used_at(acme, alice).await, None);
+        assert_eq!(stored_sessions(&pool, alice).await.len(), 1);
+        assert!(flow.take_active(&outcome).await, "原会话不动");
+        Ok(())
+    }
+
     /// 会话正被别人撤销(登出 / 移出成员)时来续期或切换:对方提交了 → `Unauthorized`、不建新会话;对方回滚了 → 照常。
     #[sqlx::test(migrations = false)]
     async fn rotation_racing_a_revocation(pool: PgPool) -> sqlx::Result<()> {

@@ -134,20 +134,32 @@ macro_rules! platform_roles {
 // 重新导出成路径的理由同下面的 `membership_select!`。
 pub(super) use platform_roles;
 
-/// 成员关系读回的公共 SELECT(tenant_members m JOIN 存活 tenants t)。`roles` = 相关子查询聚合
+/// 成员关系的读回列([`MembershipRow`]),`m` = tenant_members、`t` = tenants。`roles` = 相关子查询聚合
 /// 该成员在该租户的**存活租户角色**(scope = 'tenant',按字节序排序,parity 内存 sort)。
-/// 宏而非 const:要在 `concat!` 里拼出各查询的 'static SQL(免 AssertSqlSafe)。调用方接 `and ...` 与 ORDER BY。
-macro_rules! membership_select {
+/// 宏而非 const:要在 `concat!` 里拼出各查询的 'static SQL(免 AssertSqlSafe)。
+macro_rules! membership_columns {
     () => {
-        r#"select t.id, t.slug, t.name, t.status, t.created_at, t.updated_at, t.deleted_at,
+        r#"t.id, t.slug, t.name, t.status, t.created_at, t.updated_at, t.deleted_at,
        m.user_id, m.status as member_status, m.last_used_at, m.added_at,
        array(select r.name from member_roles mr join roles r on r.id = mr.role_id
              where mr.tenant_id = m.tenant_id and mr.user_id = m.user_id
                and r.deleted_at is null and r.scope = 'tenant'
-             order by r.name collate "C") as roles
+             order by r.name collate "C") as roles"#
+    };
+}
+pub(super) use membership_columns;
+
+/// 成员关系读回的公共 SELECT(tenant_members m JOIN 存活 tenants t)。调用方接 `and ...` 与 ORDER BY。
+macro_rules! membership_select {
+    () => {
+        concat!(
+            "select ",
+            $crate::repo::pg_support::membership_columns!(),
+            "
 from tenant_members m
 join tenants t on t.id = m.tenant_id
-where t.deleted_at is null"#
+where t.deleted_at is null"
+        )
     };
 }
 // `macro_rules!` 按文本顺序可见、跨不了模块;重新导出成路径才能让 `pg_member_repo` 写 `pg_support::membership_select!()`。
@@ -182,7 +194,7 @@ impl TryFrom<TenantRow> for Tenant {
     }
 }
 
-/// 成员关系的读回行(`membership_select!` 的列)。`member_status` 取 String,转 [`Membership`] 时解析成枚举。
+/// 成员关系的读回行(`membership_columns!` 的列)。`member_status` 取 String,转 [`Membership`] 时解析成枚举。
 #[derive(sqlx::FromRow)]
 pub(super) struct MembershipRow {
     #[sqlx(flatten)]
