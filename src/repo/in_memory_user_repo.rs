@@ -106,6 +106,7 @@ fn compare_rows(
         UserSortBy::Email => {
             compare_nulls_last(left.email.as_deref(), right.email.as_deref(), direction)
         }
+        UserSortBy::Id => Ordering::Equal, // 只剩下面兜底的 id
     };
     primary.then_with(|| apply_direction(left.id.cmp(&right.id), direction))
 }

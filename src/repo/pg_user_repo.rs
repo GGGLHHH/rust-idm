@@ -916,13 +916,15 @@ impl UserRepo for PgUserRepo {
             SortDirection::Ascending => Order::Asc,
             SortDirection::Descending => Order::Desc,
         };
-        // 排序主键表达式:字符串列(username/email)加 COLLATE "C" 强制字节序,与内存 str Ord parity
+        // 排在 id 之前的排序键:字符串列(username/email)加 COLLATE "C" 强制字节序,与内存 str Ord parity
         // (否则 PG 按列 collation 可能大小写混排漂移)。created_at / updated_at 是时间戳,无 collation。
+        // 按 id 排就只剩兜底的那个 id:ORDER BY 和 keyset 条件是同一个键,走索引顺序扫描,不用排序。
         let sort_expr = match sort_by {
-            UserSortBy::CreatedAt => Expr::col((Users::Table, Users::CreatedAt)),
-            UserSortBy::UpdatedAt => Expr::col((Users::Table, Users::UpdatedAt)),
-            UserSortBy::Username => Expr::cust(r#""users"."username" COLLATE "C""#),
-            UserSortBy::Email => Expr::cust(r#""users"."email" COLLATE "C""#),
+            UserSortBy::Id => None,
+            UserSortBy::CreatedAt => Some(Expr::col((Users::Table, Users::CreatedAt))),
+            UserSortBy::UpdatedAt => Some(Expr::col((Users::Table, Users::UpdatedAt))),
+            UserSortBy::Username => Some(Expr::cust(r#""users"."username" COLLATE "C""#)),
+            UserSortBy::Email => Some(Expr::cust(r#""users"."email" COLLATE "C""#)),
         };
 
         let mut query = Query::select();
@@ -959,9 +961,11 @@ impl UserRepo for PgUserRepo {
             query.and_where(keyset);
         }
 
-        query
-            .order_by_expr_with_nulls(sort_expr, order.clone(), NullOrdering::Last)
-            .order_by((Users::Table, Users::Id), order);
+        if let Some(sort_expr) = sort_expr {
+            query.order_by_expr_with_nulls(sort_expr, order.clone(), NullOrdering::Last);
+        }
+        // 不写 NULLS LAST:主键没有空值,而倒序写了它就和 users_alive_id_idx (id desc) 对不上。
+        query.order_by((Users::Table, Users::Id), order);
 
         match page {
             ListPage::Offset { offset, limit, .. } => {

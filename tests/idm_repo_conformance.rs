@@ -4178,6 +4178,121 @@ mod idm_tenant_contract {
         );
     }
 
+    /// 按 id 从头翻到尾,返回每一页的 id。
+    async fn walk_users_by_id(
+        users: &dyn UserRepo,
+        direction: SortDirection,
+        limit: u64,
+    ) -> Vec<Vec<Uuid>> {
+        let mut pages: Vec<Vec<Uuid>> = Vec::new();
+        let mut after: Option<Uuid> = None;
+        loop {
+            let page = ListPage::Cursor { after, limit };
+            let listed = users
+                .list(&UserListFilter::default(), UserSortBy::Id, direction, &page)
+                .await
+                .unwrap();
+            assert_eq!(listed.total, None, "cursor 分页没有总数");
+            pages.push(listed.rows.iter().map(|row| row.id).collect());
+            if listed.next_after.is_none() {
+                return pages;
+            }
+            assert_eq!(listed.next_after, listed.rows.last().map(|row| row.id));
+            after = listed.next_after;
+        }
+    }
+
+    /// `UserSortBy::Id`:按 id 排,两个方向;cursor 按同一个键翻页,每个存活账号正好出现一次 —— 空表、刚好一页、
+    /// 差一个满页、多出一个、一页一个都对,游标指到已注销的账号也对。过滤、offset、总数同别的排序键。
+    pub(crate) async fn user_list_sorts_by_id(repos: Repos) {
+        let empty: Vec<Vec<Uuid>> = vec![Vec::new()];
+        let ascending = SortDirection::Ascending;
+        let descending = SortDirection::Descending;
+        assert_eq!(walk_users_by_id(&repos.users, ascending, 2).await, empty);
+
+        let mut ids: Vec<Uuid> = Vec::new();
+        for username in ["eve", "dan", "cat", "ben", "amy", "gone"] {
+            let new_user = NewUser {
+                username,
+                password_hash: "h",
+                ..NewUser::default()
+            };
+            ids.push(repos.users.create(new_user, None).await.unwrap().id);
+        }
+        let gone = ids.pop().unwrap();
+        repos.users.soft_delete(gone, None).await.unwrap();
+        // 改过的账号也不挪位置
+        repos
+            .users
+            .update(ids[0], "eve", Some("eve@x.io"), None)
+            .await
+            .unwrap();
+        let reversed: Vec<Uuid> = ids.iter().rev().copied().collect();
+
+        for (direction, expected) in [(ascending, &ids), (descending, &reversed)] {
+            for limit in [1, 2, 4, 5, 6] {
+                let pages = walk_users_by_id(&repos.users, direction, limit).await;
+                let expected: Vec<Vec<Uuid>> = expected
+                    .chunks(limit as usize)
+                    .map(<[Uuid]>::to_vec)
+                    .collect();
+                assert_eq!(pages, expected, "{direction:?},每页 {limit} 个");
+            }
+        }
+
+        // 游标正好是最后一个 / 是已注销的账号(id 最大)→ 往后没有了;倒着翻则从它前面接着来
+        let after_gone = ListPage::Cursor {
+            after: Some(gone),
+            limit: 2,
+        };
+        let filter = UserListFilter::default();
+        let list = |direction: SortDirection, page: ListPage| {
+            let (users, filter) = (&repos.users, &filter);
+            async move {
+                let listed = users.list(filter, UserSortBy::Id, direction, &page).await;
+                let listed = listed.unwrap();
+                let ids: Vec<Uuid> = listed.rows.iter().map(|row| row.id).collect();
+                (ids, listed.total, listed.next_after)
+            }
+        };
+        assert_eq!(list(ascending, after_gone).await, (Vec::new(), None, None));
+        assert_eq!(
+            list(descending, after_gone).await,
+            (reversed[..2].to_vec(), None, Some(reversed[1]))
+        );
+
+        // offset 分页 + 总数,和过滤一起用
+        let offset = |offset: u64, limit: u64| ListPage::Offset {
+            offset,
+            limit,
+            with_total: true,
+        };
+        assert_eq!(
+            list(descending, offset(3, 10)).await,
+            (reversed[3..].to_vec(), Some(5), None)
+        );
+        assert_eq!(
+            list(ascending, offset(5, 10)).await,
+            (Vec::new(), Some(5), None)
+        );
+        let containing_e = UserListFilter {
+            username: Some("e".to_owned()),
+            ..UserListFilter::default()
+        };
+        let listed = repos
+            .users
+            .list(&containing_e, UserSortBy::Id, ascending, &offset(0, 10))
+            .await
+            .unwrap();
+        let names: Vec<&str> = listed
+            .rows
+            .iter()
+            .map(|row| row.username.as_str())
+            .collect();
+        assert_eq!(names, ["eve", "ben"]);
+        assert_eq!(listed.total, Some(2));
+    }
+
     /// 收一串 id / 角色名的方法,不管给几个都只按集合匹配:0 个、1 个、几个、上百个,夹着不存在的。
     /// 覆盖 `find_by_ids`、列表的 `roles_any` / `roles_none`、`set_roles` 事件里的角色名、`mark_published`。
     pub(crate) async fn lists_of_any_length_match_as_sets(repos: Repos) {
@@ -4324,6 +4439,7 @@ mod idm_tenant_contract {
         user_list_sorts_by_updated_at,
         membership_times_are_read_back,
         lists_of_any_length_match_as_sets,
+        user_list_sorts_by_id,
     );
 }
 
@@ -4809,6 +4925,48 @@ mod pg {
         assert_eq!(user1_memberships[0].roles, vec!["admin"]);
         let user2_memberships = members.memberships_for_user(user2).await.unwrap();
         assert_eq!(user2_memberships[0].roles, vec!["admin", "user"]);
+        Ok(())
+    }
+
+    /// `created_at` 和 id 不同序时(并发注册:id 在开事务之前取,`created_at` 是事务的 `now()`),按 id 排序的
+    /// cursor 翻页照样一个不漏、一个不重 —— 顺序读完整张表(重建投影)靠它。
+    #[sqlx::test(migrations = false)]
+    async fn pg_user_list_by_id_ignores_creation_times(pool: PgPool) -> sqlx::Result<()> {
+        use idm::{ListPage, SortDirection, UserListFilter, UserRepo, UserSortBy};
+
+        bootstrap_idm(&pool)
+            .await
+            .expect("bootstrap idm schema + 跑 migrations");
+        // id 越大 created_at 越早
+        sqlx::query(
+            "insert into users (id, username, created_at) \
+             select lpad(to_hex(n), 32, '0')::uuid, 'user' || n, now() - n * interval '1 minute' \
+             from generate_series(1, 25) n",
+        )
+        .execute(&pool)
+        .await?;
+        let users = PgUserRepo::new(pool);
+        let mut seen: Vec<Uuid> = Vec::new();
+        let mut after: Option<Uuid> = None;
+        loop {
+            let page = ListPage::Cursor { after, limit: 10 };
+            let listed = users
+                .list(
+                    &UserListFilter::default(),
+                    UserSortBy::Id,
+                    SortDirection::Ascending,
+                    &page,
+                )
+                .await
+                .unwrap();
+            seen.extend(listed.rows.iter().map(|row| row.id));
+            after = listed.next_after;
+            if after.is_none() {
+                break;
+            }
+        }
+        let expected: Vec<Uuid> = (1..=25).map(Uuid::from_u128).collect();
+        assert_eq!(seen, expected);
         Ok(())
     }
 

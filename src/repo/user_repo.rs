@@ -238,6 +238,9 @@ pub enum UserSortBy {
     Username,
     /// 邮箱(字节序,没有邮箱的排最后)。
     Email,
+    /// 账号 id(v7,先建的在前)。cursor 分页的游标就是 id,只有按它排序时翻页才保证一个不漏、一个不重,
+    /// 所以顺序读完整张表(如重建投影)用它:PG 上每页是一次索引范围扫描,翻到多深都一样快。
+    Id,
 }
 
 /// 用户仓储端口。写操作的 `by` = 审计主体(created_by / updated_by),由调用方(app)传入。
@@ -282,7 +285,8 @@ pub trait UserRepo: Send + Sync {
     async fn password_hash(&self, user_id: Uuid) -> Result<Option<String>, IdmError>;
 
     /// admin 列表:过滤(username 模糊 / roles_any / roles_none / created 区间)+ 排序
-    /// (`sort_by` × `direction`,email `NULLS LAST`,id 兜底)+ 分页(offset + 可选总数 或 cursor keyset)。
+    /// (`sort_by` × `direction`,email `NULLS LAST`,id 兜底;[`UserSortBy::Id`] 只按 id)+ 分页(offset +
+    /// 可选总数 或 cursor keyset)。
     /// **只见存活用户**;`roles` 列 = 该用户存活的**平台**角色名(按名排序);`roles_any` / `roles_none`
     /// 也只按平台角色判定。`user_roles` 里租户作用域的行(迁移 0004 复制进默认租户后的残留)一概不看。
     async fn list(
