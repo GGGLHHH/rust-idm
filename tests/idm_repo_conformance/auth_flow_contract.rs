@@ -1070,9 +1070,8 @@ mod memory_only {
         }
     }
 
-    /// 续期 / 切换进行到一半时来撤销全部:两边都做完之后,换出来的那个会话也不能再用。
-    #[tokio::test]
-    async fn revoking_everything_catches_a_rotation_in_flight() {
+    /// 接好 [`RevokingRoles`] 的服务,和一个默认租户的成员 `alice`。
+    async fn flow_with_revoking_roles() -> (Flow, Arc<RevokingRoles>) {
         let users = InMemoryUserRepo::new();
         let sessions: Arc<dyn SessionRepo> = Arc::new(InMemorySessionRepo::new_shared_with(&users));
         let roles = Arc::new(RevokingRoles {
@@ -1090,6 +1089,13 @@ mod memory_only {
         );
         let alice = flow.account("alice").await;
         flow.join(DEFAULT_TENANT_ID, alice, &[]).await;
+        (flow, roles)
+    }
+
+    /// 续期 / 切换进行到一半时来撤销全部:两边都做完之后,换出来的那个会话也不能再用。
+    #[tokio::test]
+    async fn revoking_everything_catches_a_rotation_in_flight() {
+        let (flow, roles) = flow_with_revoking_roles().await;
         for switching in [false, true] {
             let outcome = flow.login("alice").await;
             roles.armed.store(true, Ordering::SeqCst);
@@ -1103,6 +1109,21 @@ mod memory_only {
             );
         }
     }
+
+    /// 验过密码、会话还没建好时来撤销全部(改密码的最后一步):登录做完之后,那个会话也不能再用。
+    #[tokio::test]
+    async fn revoking_everything_catches_a_login_in_flight() {
+        let (flow, roles) = flow_with_revoking_roles().await;
+        roles.armed.store(true, Ordering::SeqCst);
+        let outcome = flow.login("alice").await;
+        let revocation = roles.revocation.lock().unwrap().take();
+        let revocation = revocation.expect("登录途中撤销过");
+        revocation.await.expect("撤销任务").unwrap();
+        assert_fails!(
+            flow.service.refresh(&outcome.refresh_token).await,
+            IdmError::Unauthorized
+        );
+    }
 }
 
 /// 只在 PG 上有意义的:落库的行,和靠行锁造出来的并发竞态。
@@ -1114,9 +1135,9 @@ mod pg_only {
     use std::time::Duration as StdDuration;
 
     use idm::{
-        AuthService, ChangePasswordInput, DEFAULT_TENANT_ID, FakeHasher, IdmError, LoginEntry,
-        MemberRepo, PgMemberRepo, PgRoleRepo, PgSessionRepo, PgUserRepo, RegisterInput, RoleRepo,
-        RoleScope, SessionRepo, UserRepo,
+        AuthOutcome, AuthService, ChangePasswordInput, CredentialFailure, DEFAULT_TENANT_ID,
+        FakeHasher, IdmError, LoginEntry, MemberRepo, PgMemberRepo, PgRoleRepo, PgSessionRepo,
+        PgUserRepo, RegisterInput, RoleRepo, RoleScope, SessionRepo, UserRepo,
     };
     use sqlx::pool::PoolConnection;
     use sqlx::{PgPool, Postgres, Transaction};
@@ -1127,7 +1148,7 @@ mod pg_only {
     use tracing::{Event, Metadata, Subscriber, callsite, subscriber};
     use uuid::Uuid;
 
-    use super::{Clock as _, Flow, PASSWORD, REFRESH_TTL, key, login_input};
+    use super::{Clock as _, Flow, PASSWORD, PASSWORD_HASH, REFRESH_TTL, key, login_input};
     use crate::pg::bootstrap_idm;
 
     /// 一段流程里调了哪些仓储方法(`pg.*` span 名,按先后)、一共执行了几条 SQL(sqlx 每条语句记一个事件)。
@@ -1315,7 +1336,7 @@ mod pg_only {
                 LoginEntry::Tenant(DEFAULT_TENANT_ID),
                 "pg.sessions.enter_tenant",
             ),
-            (LoginEntry::Platform, "pg.sessions.create"),
+            (LoginEntry::Platform, "pg.sessions.enter_platform"),
         ] {
             let login = service.login_with(login_input("alice"), |_| Some(entry));
             let (outcome, calls) = count_calls(login).await;
@@ -1742,6 +1763,95 @@ mod pg_only {
         assert!(rows.iter().all(|row| !row.revoked));
         let used_at = flow.last_used_at(DEFAULT_TENANT_ID, alice).await;
         assert!(used_at.is_some());
+        Ok(())
+    }
+
+    /// 用密码登录的三条路:`login`,和 `login_with` 挑租户 / 挑平台上下文。
+    const PASSWORD_LOGINS: [Option<LoginEntry>; 3] = [
+        None,
+        Some(LoginEntry::Tenant(DEFAULT_TENANT_ID)),
+        Some(LoginEntry::Platform),
+    ];
+
+    /// `alice` 用 [`PASSWORD`] 登录,走 [`PASSWORD_LOGINS`] 里的一条。
+    async fn login_through(
+        flow: Arc<Flow>,
+        entry: Option<LoginEntry>,
+    ) -> Result<AuthOutcome, IdmError> {
+        let input = login_input("alice");
+        match entry {
+            None => flow.service.login(input).await,
+            Some(entry) => flow.service.login_with(input, |_| Some(entry)).await,
+        }
+    }
+
+    /// 旧密码验过了、会话正在建(卡在外键要的账号行锁上)时改密码:改密码返回之后,那个会话不能再用。
+    #[sqlx::test(migrations = false)]
+    async fn password_change_catches_a_login_in_flight(pool: PgPool) -> sqlx::Result<()> {
+        let flow = flow_on(&pool).await;
+        let alice = flow.account("alice").await;
+        flow.join(DEFAULT_TENANT_ID, alice, &[]).await;
+        for entry in PASSWORD_LOGINS {
+            let login = login_through(Arc::clone(&flow), entry);
+            let hold_account = "select 1 from users where id = $1 for update";
+            let (mut blocker, login) = start_behind(&pool, hold_account, alice, login).await;
+            let spare = pool.acquire().await?;
+            let changing = Arc::clone(&flow);
+            let change = queue_second(&mut blocker, spare, async move {
+                let input = ChangePasswordInput {
+                    current_password: PASSWORD.to_owned(),
+                    new_password: "changed-password".to_owned(),
+                };
+                changing.service.change_password(alice, input).await
+            })
+            .await;
+            blocker.rollback().await?;
+            login.await.unwrap().unwrap();
+            change.await.unwrap().unwrap();
+
+            let sessions = stored_sessions(&pool, alice).await;
+            assert!(!sessions.is_empty());
+            assert!(
+                sessions.iter().all(|session| session.revoked),
+                "{entry:?}: 旧密码登录的会话活过了改密码: {sessions:?}"
+            );
+            let reset = flow.users.update_password(alice, PASSWORD_HASH).await;
+            reset.unwrap();
+        }
+        Ok(())
+    }
+
+    /// 旧密码刚验过,改密码抢先一步、还没提交:登录等它。提交了 → 按密码错处理,什么都不留;回滚了 → 照常登录。
+    #[sqlx::test(migrations = false)]
+    async fn login_waits_for_a_password_change_in_flight(pool: PgPool) -> sqlx::Result<()> {
+        let flow = flow_on(&pool).await;
+        let alice = flow.account("alice").await;
+        flow.join(DEFAULT_TENANT_ID, alice, &[]).await;
+        let change = "update user_password set password_hash = 'fake$changed' where user_id = $1";
+        for entry in PASSWORD_LOGINS {
+            let login = login_through(Arc::clone(&flow), entry);
+            let (password_change, login) = start_behind(&pool, change, alice, login).await;
+            password_change.commit().await?;
+            assert_fails!(
+                login.await.unwrap(),
+                IdmError::InvalidCredentials(CredentialFailure::BadPassword)
+            );
+            assert!(stored_sessions(&pool, alice).await.is_empty(), "{entry:?}");
+            assert_eq!(flow.last_used_at(DEFAULT_TENANT_ID, alice).await, None);
+            let reset = flow.users.update_password(alice, PASSWORD_HASH).await;
+            reset.unwrap();
+        }
+        for (entry, count) in PASSWORD_LOGINS.into_iter().zip(1..) {
+            let login = login_through(Arc::clone(&flow), entry);
+            let (password_change, login) = start_behind(&pool, change, alice, login).await;
+            password_change.rollback().await?;
+            login.await.unwrap().unwrap();
+            assert_eq!(
+                stored_sessions(&pool, alice).await.len(),
+                count,
+                "{entry:?}"
+            );
+        }
         Ok(())
     }
 }
