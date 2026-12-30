@@ -17,6 +17,39 @@ use time::{Duration, OffsetDateTime};
 use tokio::time::sleep;
 use uuid::Uuid;
 
+/// 同一批用例生成内存入口(默认 cargo test)和 PG 入口(pg-conformance)。`$env` = 用例收的环境类型,要有
+/// `memory()` 和 `pg(pool)` 两个构造函数。
+macro_rules! both_backends {
+    ($env:ident: $($case:ident),* $(,)?) => {
+        mod memory {
+            $(
+                #[tokio::test]
+                async fn $case() {
+                    super::$case(super::$env::memory()).await;
+                }
+            )*
+        }
+
+        #[cfg(feature = "pg-conformance")]
+        mod pg {
+            $(
+                #[sqlx::test(migrations = false)]
+                async fn $case(pool: sqlx::PgPool) -> sqlx::Result<()> {
+                    crate::pg::bootstrap_idm(&pool)
+                        .await
+                        .expect("bootstrap idm schema + 跑 migrations");
+                    super::$case(super::$env::pg(pool)).await;
+                    Ok(())
+                }
+            )*
+        }
+    };
+}
+
+// 服务层会话流程的契约(登录 / 续期 / 切换租户 / me),单独一个文件;不直接放 `tests/` 下,免得被当成另一个测试二进制。
+#[path = "idm_repo_conformance/auth_flow_contract.rs"]
+mod auth_flow_contract;
+
 /// 契约唯一真相源。三个 repo 协作(user → session → role),内存与 PG 都调它。
 /// PG 有 FK(sessions/user_roles → users),故必须先建 user 再建 session/grant。
 async fn idm_repo_contract(
@@ -3742,7 +3775,7 @@ mod idm_tenant_contract {
     }
 
     /// 等一小会儿,让前后两次写拿到严格递增的时间戳(内存时钟 / PG `now()` 都按墙钟走)。
-    async fn tick() {
+    pub(crate) async fn tick() {
         sleep(Duration::milliseconds(10).unsigned_abs()).await;
     }
 
@@ -4145,35 +4178,8 @@ mod idm_tenant_contract {
         );
     }
 
-    /// 同一批用例生成内存入口(默认 cargo test)和 PG 入口(pg-conformance)。
-    macro_rules! both_backends {
-        ($($case:ident),* $(,)?) => {
-            mod memory {
-                $(
-                    #[tokio::test]
-                    async fn $case() {
-                        super::$case(super::Repos::memory()).await;
-                    }
-                )*
-            }
-
-            #[cfg(feature = "pg-conformance")]
-            mod pg {
-                $(
-                    #[sqlx::test(migrations = false)]
-                    async fn $case(pool: sqlx::PgPool) -> sqlx::Result<()> {
-                        crate::pg::bootstrap_idm(&pool)
-                            .await
-                            .expect("bootstrap idm schema + 跑 migrations");
-                        super::$case(super::Repos::pg(pool)).await;
-                        Ok(())
-                    }
-                )*
-            }
-        };
-    }
-
     both_backends!(
+        Repos:
         add_member_then_memberships_for_user_lists_it,
         suspended_tenant_excluded_from_memberships,
         inactive_member_excluded,
