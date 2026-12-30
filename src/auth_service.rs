@@ -422,9 +422,8 @@ where
     ///
     /// 已软删 / 不存在 → `NotFound`。
     pub async fn me(&self, user_id: Uuid) -> Result<UserView, IdmError> {
-        let user = self.users.find_by_id(user_id).await?;
-        let roles = self.roles.roles_for_user(user_id).await?;
-        Ok(UserView::new(&user, roles))
+        let found = self.users.find_with_roles(user_id, &self.roles).await?;
+        Ok(UserView::new(&found.user, found.roles))
     }
 
     /// 刷新:验 refresh hash → 轮换(撤旧会话、发新会话)。同一 refresh token 并发使用:撤销是条件更新,

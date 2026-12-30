@@ -8,6 +8,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::list_page::{ListPage, ListResult, SortDirection};
+use super::role_repo::RoleRepo;
 use crate::idm_error::IdmError;
 
 /// 建号所需的字段(`create` / `create_with_roles` / `create_with_membership` 共用;手机号建号见 [`NewPhoneUser`])。
@@ -165,6 +166,24 @@ impl fmt::Debug for UserWithHash {
     }
 }
 
+/// 用户 + 平台角色名([`UserRepo::find_with_roles`],`/me` 用)。
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct UserWithRoles {
+    /// 用户。
+    pub user: User,
+    /// 存活的**平台**角色名(按名排序)。
+    pub roles: Vec<String>,
+}
+
+impl UserWithRoles {
+    /// 组装(给自己实现 [`UserRepo`] 的调用方用)。
+    #[must_use]
+    pub fn new(user: User, roles: Vec<String>) -> Self {
+        Self { user, roles }
+    }
+}
+
 /// admin 用户列表读模型。比 `User` 多 `roles`(平台角色名),不含审计写字段。
 /// `roles` 映射 PG `text[]`(相关子查询聚合、按名排序);内存实现同样按名排序以保 parity。
 #[derive(Clone, Debug, PartialEq)]
@@ -260,6 +279,19 @@ pub trait UserRepo: Send + Sync {
 
     /// 按 id 查存活用户。不存在 / 已软删 → `NotFound`。
     async fn find_by_id(&self, id: Uuid) -> Result<User, IdmError>;
+
+    /// 按 id 查存活用户,连同他的平台角色名(口径同 [`RoleRepo::roles_for_user`])。不存在 / 已软删 → `NotFound`。
+    ///
+    /// `roles` 给默认实现用(先 [`Self::find_by_id`] 再查角色);PG 实现覆盖成一条 SQL,直接读同库的角色表。
+    async fn find_with_roles(
+        &self,
+        id: Uuid,
+        roles: &dyn RoleRepo,
+    ) -> Result<UserWithRoles, IdmError> {
+        let user = self.find_by_id(id).await?;
+        let roles = roles.roles_for_user(id).await?;
+        Ok(UserWithRoles::new(user, roles))
+    }
 
     /// 按 id **批量**查存活用户(跨模块富化的根原语:如 widget 列表补 created_by 的 username)。
     /// 一条 SQL(`WHERE id = ANY($1)`)解 N+1;查不到的 id 不在结果里(交调用方降级)。
@@ -394,6 +426,14 @@ impl<T: UserRepo + ?Sized> UserRepo for Arc<T> {
         (**self).find_by_id(id).await
     }
 
+    async fn find_with_roles(
+        &self,
+        id: Uuid,
+        roles: &dyn RoleRepo,
+    ) -> Result<UserWithRoles, IdmError> {
+        (**self).find_with_roles(id, roles).await
+    }
+
     async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<User>, IdmError> {
         (**self).find_by_ids(ids).await
     }
@@ -521,6 +561,14 @@ impl<T: UserRepo + ?Sized> UserRepo for Box<T> {
 
     async fn find_by_id(&self, id: Uuid) -> Result<User, IdmError> {
         (**self).find_by_id(id).await
+    }
+
+    async fn find_with_roles(
+        &self,
+        id: Uuid,
+        roles: &dyn RoleRepo,
+    ) -> Result<UserWithRoles, IdmError> {
+        (**self).find_with_roles(id, roles).await
     }
 
     async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<User>, IdmError> {

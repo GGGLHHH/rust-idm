@@ -56,5 +56,5 @@ pub use session_repo::{Session, SessionRepo};
 pub use tenant_repo::{NewTenant, TenantRepo};
 pub use user_repo::{
     AccountSecurity, NewPhoneUser, NewUser, PasswordOrigin, User, UserListFilter, UserListRow,
-    UserRepo, UserSortBy, UserWithHash,
+    UserRepo, UserSortBy, UserWithHash, UserWithRoles,
 };

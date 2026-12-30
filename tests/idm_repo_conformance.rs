@@ -4180,6 +4180,68 @@ mod idm_tenant_contract {
         );
     }
 
+    /// `find_with_roles` = `find_by_id` + `roles_for_user`,一次读齐:账号各列一致、角色只算平台作用域并按名排序、
+    /// 没有角色为空;不存在 / 已注销 → `NotFound`(哪怕还留着角色授予)。
+    pub(crate) async fn find_with_roles_reads_user_and_platform_roles(repos: Repos) {
+        let mut role_ids: Vec<Uuid> = Vec::new();
+        let catalog = [
+            ("operator", RoleScope::Platform),
+            ("t_admin", RoleScope::Tenant),
+            ("Auditor", RoleScope::Platform),
+        ];
+        for (name, scope) in catalog {
+            let role = NewRole {
+                name,
+                display_name: name,
+                scope,
+            };
+            role_ids.push(repos.roles.upsert(role, None).await.unwrap());
+        }
+        let new_user = NewUser {
+            username: "alice",
+            email: Some("alice@x.io"),
+            password_hash: "h",
+            ..NewUser::default()
+        };
+        let alice = repos
+            .users
+            .create_with_roles(new_user, &role_ids, None)
+            .await
+            .unwrap();
+        let phone_user = NewPhoneUser {
+            username: "bob",
+            phone: "+8613800000001",
+        };
+        let bob = repos
+            .users
+            .create_phone_user_with_membership(phone_user, None, &[], None)
+            .await
+            .unwrap();
+        let alice = repos
+            .users
+            .set_verified_email(alice.id, "alice2@x.io", None)
+            .await
+            .unwrap();
+
+        let find = async |id: Uuid| repos.users.find_with_roles(id, &repos.roles).await;
+        let found = find(alice.id).await.unwrap();
+        assert_eq!(found.user, alice);
+        assert_eq!(found.user, repos.users.find_by_id(alice.id).await.unwrap());
+        assert_eq!(found.roles, ["Auditor", "operator"]);
+        assert_eq!(
+            found.roles,
+            repos.roles.roles_for_user(alice.id).await.unwrap()
+        );
+        let found = find(bob.id).await.unwrap();
+        assert_eq!(found.user, bob);
+        assert!(found.roles.is_empty());
+
+        repos.users.soft_delete(alice.id, None).await.unwrap();
+        for id in [alice.id, Uuid::now_v7()] {
+            assert!(matches!(find(id).await, Err(IdmError::NotFound)));
+        }
+    }
+
     /// `roles_for_users` = 对每个**存活的**人各问一次 `roles_for_user`,只是一次问完:只算平台作用域、按名排序(和授予的先后
     /// 无关);没有平台角色的、已注销的人不在结果里;空输入、不存在的、重复的 id 都行。
     pub(crate) async fn roles_for_users_matches_roles_for_user(repos: Repos) {
@@ -4526,6 +4588,7 @@ mod idm_tenant_contract {
         lists_of_any_length_match_as_sets,
         user_list_sorts_by_id,
         roles_for_users_matches_roles_for_user,
+        find_with_roles_reads_user_and_platform_roles,
     );
 }
 

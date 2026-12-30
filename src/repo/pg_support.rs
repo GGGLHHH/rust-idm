@@ -118,6 +118,22 @@ pub(super) async fn resolve_role_names(
         .map_err(|e| IdmError::Internal(e.into()))
 }
 
+/// 某账号存活**平台**角色名的相关子查询(`text[]`,按字节序排序,parity 内存 sort)。`$user_id` = 外层查询里账号 id 的写法。
+/// 只取平台作用域:`user_roles` 里迁移 0004 留下的租户作用域行不算平台角色。
+macro_rules! platform_roles {
+    ($user_id:literal) => {
+        concat!(
+            "array(select r.name from user_roles ur join roles r on r.id = ur.role_id \
+             where ur.user_id = ",
+            $user_id,
+            " and r.deleted_at is null and r.scope = 'platform' \
+             order by r.name collate \"C\")"
+        )
+    };
+}
+// 重新导出成路径的理由同下面的 `membership_select!`。
+pub(super) use platform_roles;
+
 /// 成员关系读回的公共 SELECT(tenant_members m JOIN 存活 tenants t)。`roles` = 相关子查询聚合
 /// 该成员在该租户的**存活租户角色**(scope = 'tenant',按字节序排序,parity 内存 sort)。
 /// 宏而非 const:要在 `concat!` 里拼出各查询的 'static SQL(免 AssertSqlSafe)。调用方接 `and ...` 与 ORDER BY。

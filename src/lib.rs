@@ -82,7 +82,7 @@ pub use repo::{
     NewTenant, NewUser, OutboxRecord, OutboxRepo, PasswordOrigin, PgMemberRepo, PgOutboxRepo,
     PgRoleRepo, PgSessionRepo, PgTenantRepo, PgUserRepo, Role, RoleGrant, RoleRepo, Session,
     SessionRepo, SortDirection, TenantRepo, User, UserListFilter, UserListRow, UserRepo,
-    UserSortBy, UserWithHash,
+    UserSortBy, UserWithHash, UserWithRoles,
 };
 pub use tenant::{
     DEFAULT_TENANT_ID, MemberKey, MemberStatus, Membership, RoleScope, Tenant, TenantStatus,

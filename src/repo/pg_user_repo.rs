@@ -15,9 +15,10 @@ use uuid::Uuid;
 
 use super::list_page::{ListPage, ListResult, SortDirection};
 use super::pg_schema::{Roles, TenantMembers, UserPassword, UserRoles, Users};
+use super::role_repo::RoleRepo;
 use super::user_repo::{
     AccountSecurity, NewPhoneUser, NewUser, PasswordOrigin, User, UserListFilter, UserListRow,
-    UserRepo, UserSortBy, UserWithHash,
+    UserRepo, UserSortBy, UserWithHash, UserWithRoles,
 };
 use super::{event_payload, pg_support};
 use crate::idm_error::IdmError;
@@ -80,7 +81,7 @@ struct UserFields<'fields> {
     taken: &'static str,
 }
 
-/// admin 列表的读回行:用户列 + `roles`(平台角色名 `text[]`),转 [`UserListRow`]。
+/// 用户列 + `roles`(平台角色名 `text[]`)的读回行:admin 列表转 [`UserListRow`],`find_with_roles` 转 [`UserWithRoles`]。
 #[derive(sqlx::FromRow)]
 struct UserWithRolesRow {
     #[sqlx(flatten)]
@@ -91,6 +92,12 @@ struct UserWithRolesRow {
 impl From<UserWithRolesRow> for UserListRow {
     fn from(row: UserWithRolesRow) -> Self {
         UserListRow::new(User::from(row.user), row.roles)
+    }
+}
+
+impl From<UserWithRolesRow> for UserWithRoles {
+    fn from(row: UserWithRolesRow) -> Self {
+        UserWithRoles::new(User::from(row.user), row.roles)
     }
 }
 
@@ -523,6 +530,28 @@ impl UserRepo for PgUserRepo {
         Ok(User::from(row))
     }
 
+    #[tracing::instrument(name = "pg.users.find_with_roles", skip_all)]
+    async fn find_with_roles(
+        &self,
+        id: Uuid,
+        _roles: &dyn RoleRepo,
+    ) -> Result<UserWithRoles, IdmError> {
+        // user_roles / roles 和 users 同库:子查询一起读,不经角色仓储。
+        const SQL: &str = concat!(
+            "select users.id, users.username, users.email, users.email_verified, users.phone, \
+                    users.created_at, users.updated_at, ",
+            pg_support::platform_roles!("users.id"),
+            " as roles from users where users.id = $1 and users.deleted_at is null"
+        );
+        let row: UserWithRolesRow = sqlx::query_as(SQL)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(pg_support::internal)?
+            .ok_or(IdmError::NotFound)?;
+        Ok(UserWithRoles::from(row))
+    }
+
     #[tracing::instrument(name = "pg.users.find_by_ids", skip_all)]
     async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<User>, IdmError> {
         if ids.is_empty() {
@@ -936,14 +965,8 @@ impl UserRepo for PgUserRepo {
             .column((Users::Table, Users::Phone))
             .column((Users::Table, Users::CreatedAt))
             .column((Users::Table, Users::UpdatedAt))
-            // roles 列:相关子查询聚合成 text[](按名排序,parity with 内存)。只取平台角色
-            // (user_roles 里迁移残留的租户作用域行不显示,同 user_has_role_subquery)。
             .expr_as(
-                Expr::cust(
-                    "array(SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
-                     WHERE ur.user_id = users.id AND r.deleted_at IS NULL AND r.scope = 'platform' \
-                     ORDER BY r.name COLLATE \"C\")",
-                ),
+                Expr::cust(pg_support::platform_roles!("users.id")),
                 Alias::new("roles"),
             )
             .from(Users::Table);
