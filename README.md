@@ -1,5 +1,7 @@
 # idm
 
+[![Listed on ValtersIT IT Projects](https://www.valtersit.com/it-projects/badge.svg)](https://www.valtersit.com/it-projects/)
+
 自包含的**认证 / 身份(IDM)领域与服务库(零 HTTP)**:`AuthService` + 可替换的仓储 / 密码哈希 / 令牌 / 时钟端口 + 自己的 `IdmError`。
 作为库嵌进应用使用,HTTP 边界(路由、DTO、校验、cookie)归消费方。
 
