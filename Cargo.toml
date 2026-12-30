@@ -14,8 +14,9 @@ keywords = ["auth", "idm", "jwt", "authentication", "argon2"]
 categories = ["authentication"]
 
 [dependencies]
-# 库里只用 spawn_blocking(argon2 哈希挪出 worker 线程),只要 rt;测试用的 macros / time 见 [dev-dependencies]。
-tokio = { version = "1", features = ["rt"] }
+# rt:spawn_blocking(argon2 哈希挪出 worker 线程);sync:内存会话仓储跨 await 持有的读写锁。
+# 测试用的 macros / time 见 [dev-dependencies]。
+tokio = { version = "1", features = ["rt", "sync"] }
 
 # serde:JWT Claims 编解码 + outbox payload(serde_json::Value)用(无 HTTP / DTO 序列化)。
 serde = { version = "1", features = ["derive"] }

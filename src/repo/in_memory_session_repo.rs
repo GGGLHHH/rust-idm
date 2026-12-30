@@ -5,12 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use time::OffsetDateTime;
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
-use super::in_memory_support;
 use super::in_memory_support::TenantStore;
 use super::in_memory_user_repo::InMemoryUserRepo;
-use super::session_repo::{Session, SessionRepo};
+use super::session_repo::{AccountRepos, NewSession, RotatedSession, Session, SessionRepo};
+use super::{in_memory_support, session_repo};
 use crate::idm_error::IdmError;
 use crate::tenant::MemberKey;
 
@@ -24,7 +25,7 @@ struct SessionRow {
 
 /// 会话内存实现。
 ///
-/// 登录 / 换发会话的几个方法用端口的默认实现:逐步调各个内存仓储,并发重放由 `revoke` 挡住(查和改在同一把锁里)。
+/// 登录 / 换发会话的几个方法用端口默认的组合方式:逐步调各个内存仓储,并发重放由 `revoke` 挡住(查和改在同一把锁里)。
 /// 独立存储的([`Self::new`])也能用 —— 账号、角色、成员关系都从传进来的仓储读。
 ///
 /// # Panics
@@ -34,6 +35,8 @@ struct SessionRow {
 #[derive(Default)]
 pub struct InMemorySessionRepo {
     store: Mutex<Vec<SessionRow>>,
+    /// 换发拿读锁、`revoke_all` 拿写锁(镜像 PG 的换发锁):撤销全部要等正在换发的做完,才撤得到它换出来的会话。
+    rotations: RwLock<()>,
     /// 租户存储(镜像 PG `sessions.tenant_id → tenants` 的外键:建会话时校验租户存在)。
     tenants: Arc<TenantStore>,
 }
@@ -49,8 +52,8 @@ impl InMemorySessionRepo {
     #[must_use]
     pub fn new_shared_with(users: &InMemoryUserRepo) -> Self {
         Self {
-            store: Mutex::new(Vec::new()),
             tenants: Arc::clone(&users.tenants),
+            ..Self::default()
         }
     }
 
@@ -120,7 +123,31 @@ impl SessionRepo for InMemorySessionRepo {
         Ok(true)
     }
 
+    async fn rotate(
+        &self,
+        token_hash: &str,
+        now: OffsetDateTime,
+        next: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<RotatedSession, IdmError> {
+        let _rotating = self.rotations.read().await;
+        session_repo::rotate_step_by_step(self, token_hash, now, next, repos).await
+    }
+
+    async fn switch_tenant(
+        &self,
+        token_hash: &str,
+        now: OffsetDateTime,
+        member: MemberKey,
+        next: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<RotatedSession, IdmError> {
+        let _rotating = self.rotations.read().await;
+        session_repo::switch_tenant_step_by_step(self, token_hash, now, member, next, repos).await
+    }
+
     async fn revoke_all(&self, user_id: Uuid, except: Option<Uuid>) -> Result<(), IdmError> {
+        let _nobody_rotating = self.rotations.write().await;
         self.revoke_where(|session| session.user_id == user_id && Some(session.id) != except);
         Ok(())
     }

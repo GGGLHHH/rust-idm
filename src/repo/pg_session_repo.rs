@@ -8,6 +8,10 @@
 //! 几步共用语句开始时的快照,而改行时 PG 会等并发事务提交、再按**最新的行**重新判断 `where`。所以改行的 `where` 里重复写
 //! 一遍状态不是多余:两个请求抢同一个会话,后到的看到它已撤销、改到 0 行;记 `last_used_at` 时成员刚被移出 / 停用,也改到
 //! 0 行。
+//!
+//! **`revoke_all` 要连正在换发的一起撤**,单靠行锁做不到:它等到换发提交,看旧会话已撤销就跳过,刚插入的新会话又不在自己的
+//! 快照里,漏掉的那个能一直续下去。所以换发先拿这个账号的共享锁(`rotation_lock_key!`,提交时放),`revoke_all` 先拿独占锁
+//! 再撤:在途的换发等它们提交,新来的排在后面、轮到时旧会话已经撤了。两边都先拿这把锁、再碰行,不会互相等死。
 
 use async_trait::async_trait;
 use sea_query::{Expr, ExprTrait, PostgresQueryBuilder, Query};
@@ -64,6 +68,17 @@ const ENTER_TENANT: &str = "with entered as (
 insert into sessions (id, user_id, tenant_id, token_hash, expires_at, created_by, updated_by)
 select $4, user_id, tenant_id, $5, $6, $7, $7 from entered";
 
+/// 一个账号的换发锁(advisory lock)的键,用法见模块说明。`$user_id`:uuid 类型的 SQL 表达式。
+macro_rules! rotation_lock_key {
+    ($user_id:literal) => {
+        concat!(
+            "hashtextextended('idm.sessions:' || ",
+            $user_id,
+            "::text, 0)"
+        )
+    };
+}
+
 /// 会话主人的身份:账号(`u`)、平台角色、成员关系(`m` / `t`)。读回见 [`IdentityRow`]。
 macro_rules! identity_columns {
     () => {
@@ -79,11 +94,18 @@ macro_rules! identity_columns {
     };
 }
 
-/// 续期:撤销旧会话 → 读主人的身份 → 账号还在、成员关系还有效才建新会话。没有活跃会话 → 0 行。
+/// 续期:拿换发锁 → 撤销旧会话 → 读主人的身份 → 账号还在、成员关系还有效才建新会话。没有活跃会话 → 0 行。
 /// `$1` 旧 token hash,`$2` 判断过期的时刻,`$3` 撤销时刻,`$4` 新会话 id,`$5` 新 token hash,`$6` 新会话到期时刻,`$7` 审计主体。
 const ROTATE: &str = concat!(
-    r#"with consumed as (
+    "with active as (
+  select pg_advisory_xact_lock_shared(",
+    rotation_lock_key!("user_id"),
+    r#")
+    from sessions
+   where token_hash = $1 and revoked_at is null and expires_at > $2
+), consumed as (
   update sessions set revoked_at = $3
+    from active
    where token_hash = $1 and revoked_at is null and expires_at > $2
   returning user_id as owner_id, tenant_id as session_tenant_id
 ), identity as (
@@ -105,15 +127,17 @@ const ROTATE: &str = concat!(
 select identity.*, exists (select 1 from issued) as issued from identity"#
 );
 
-/// 切换租户:查会话和主人的身份 → 全部有效才记 `last_used_at` → 撤销旧会话 → 建新会话。没有活跃会话 → 0 行。
+/// 切换租户:拿换发锁,查会话和主人的身份 → 全部有效才记 `last_used_at` → 撤销旧会话 → 建新会话。没有活跃会话 → 0 行。
 /// `$1` 旧 token hash,`$2` 判断过期的时刻,`$3` 目标租户,`$4` 调用方的账号,`$5` 现在(`last_used_at` 和撤销时刻),
 /// `$6` 新会话 id,`$7` 新 token hash,`$8` 新会话到期时刻,`$9` 审计主体。
 ///
 /// 撤旧会话按 `token_hash` 找,不按前面查到的 id 连:按 id 连,规划器要去探主键的两端,保留期清理之后、vacuum 之前
 /// 每次规划多读一两百页。
 const SWITCH_TENANT: &str = concat!(
-    r#"with active as (
-  select user_id as owner_id
+    "with active as (
+  select user_id as owner_id, pg_advisory_xact_lock_shared(",
+    rotation_lock_key!("user_id"),
+    r#")
     from sessions
    where token_hash = $1 and revoked_at is null and expires_at > $2
 ), identity as (
@@ -474,6 +498,17 @@ impl SessionRepo for PgSessionRepo {
 
     #[tracing::instrument(name = "pg.sessions.revoke_all", skip_all)]
     async fn revoke_all(&self, user_id: Uuid, except: Option<Uuid>) -> Result<(), IdmError> {
+        let mut tx = self.pool.begin().await.map_err(pg_support::internal)?;
+        // 拿锁单独一条:下一条语句的快照要在拿到锁之后取,才看得见等到的那些换发刚插入的会话。
+        sqlx::query(concat!(
+            "select pg_advisory_xact_lock(",
+            rotation_lock_key!("$1::uuid"),
+            ")"
+        ))
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(pg_support::internal)?;
         let mut query = Query::update();
         query
             .table(Sessions::Table)
@@ -485,10 +520,10 @@ impl SessionRepo for PgSessionRepo {
         }
         let (sql, values) = query.build_sqlx(PostgresQueryBuilder);
         sqlx::query_with(AssertSqlSafe(sql), values)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
-            .map_err(|e| IdmError::Internal(e.into()))?;
-        Ok(())
+            .map_err(pg_support::internal)?;
+        tx.commit().await.map_err(pg_support::internal)
     }
 
     #[tracing::instrument(name = "pg.sessions.revoke_for_member", skip_all)]

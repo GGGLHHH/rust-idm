@@ -1,5 +1,6 @@
 //! [`AuthService`] 会话流程的契约:登录 / 后台登录 / 续期 / 切换租户 / `me` 的结果、错误码与判断顺序,以及留下的
-//! 痕迹(旧会话作废没有、`last_used_at` 记没记)。**同一批断言对内存与 PG 各跑一遍**,并发竞态只在 PG 上跑。
+//! 痕迹(旧会话作废没有、`last_used_at` 记没记)。**同一批断言对内存与 PG 各跑一遍**;并发竞态两边造法不同,
+//! 单独写在 `pg_only` / `memory_only` 里。
 //!
 //! 只经公开 API 观察,不看里面调了几次仓储:合并往返、换 SQL 都不该让这里变红。
 //! 会话还活不活用 `logout` 判断:撤到了返回 `Some`(顺带把它用掉),已经作废返回 `None`。
@@ -230,6 +231,21 @@ impl Flow {
         assert_eq!(claims.issued_at, self.clock.now());
         assert_eq!(claims.expires_at - claims.issued_at, outcome.access_max_age);
         assert_eq!(outcome.refresh_max_age, REFRESH_TTL);
+    }
+
+    /// 用掉 `outcome` 的 refresh 换一个新会话:续期,或者(`switching`)切换到默认租户。
+    async fn rotate(
+        &self,
+        outcome: &AuthOutcome,
+        switching: bool,
+    ) -> Result<AuthOutcome, IdmError> {
+        let refresh_token = &outcome.refresh_token;
+        if switching {
+            let member = key(DEFAULT_TENANT_ID, outcome.user.id);
+            self.service.switch_tenant(refresh_token, member).await
+        } else {
+            self.service.refresh(refresh_token).await
+        }
     }
 
     /// 这个结果里的 refresh 会话还活着吗。**会把它用掉**。
@@ -984,7 +1000,112 @@ both_backends!(
     me_reads_the_account_and_platform_roles,
 );
 
-/// 只在 PG 上有意义的:落库的行,和并发竞态(内存仓储的方法中途不让出执行权,交错不出来)。
+/// 只在内存实现上造的竞态。PG 靠行锁把一条语句卡在中间(见 `pg_only`);内存仓储没有这样的地方,从角色仓储插进去。
+mod memory_only {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use idm::{
+        DEFAULT_TENANT_ID, IdmError, InMemoryMemberRepo, InMemoryRoleRepo, InMemorySessionRepo,
+        InMemoryTenantRepo, InMemoryUserRepo, NewRole, Role, RoleGrant, RoleRepo, SessionRepo,
+    };
+    use tokio::task;
+    use tokio::task::JoinHandle;
+    use uuid::Uuid;
+
+    use super::Flow;
+
+    /// 换发在撤掉旧会话之后、建新会话之前要查一次平台角色:`armed` 时趁这会儿起一个 `revoke_all`,任务留给用例去等。
+    struct RevokingRoles {
+        inner: InMemoryRoleRepo,
+        sessions: Arc<dyn SessionRepo>,
+        armed: AtomicBool,
+        revocation: Mutex<Option<JoinHandle<Result<(), IdmError>>>>,
+    }
+
+    #[async_trait]
+    impl RoleRepo for RevokingRoles {
+        async fn upsert(&self, role: NewRole<'_>, by: Option<&str>) -> Result<Uuid, IdmError> {
+            self.inner.upsert(role, by).await
+        }
+
+        async fn grant(&self, grant: RoleGrant, by: Option<&str>) -> Result<(), IdmError> {
+            self.inner.grant(grant, by).await
+        }
+
+        async fn roles_for_user(&self, user_id: Uuid) -> Result<Vec<String>, IdmError> {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                let sessions = Arc::clone(&self.sessions);
+                let revocation =
+                    tokio::spawn(async move { sessions.revoke_all(user_id, None).await });
+                // 没有东西挡着的话,它在这几轮里就做完了
+                for _turn in 0..8 {
+                    task::yield_now().await;
+                }
+                *self.revocation.lock().unwrap() = Some(revocation);
+            }
+            self.inner.roles_for_user(user_id).await
+        }
+
+        async fn roles_for_users(
+            &self,
+            user_ids: &[Uuid],
+        ) -> Result<HashMap<Uuid, Vec<String>>, IdmError> {
+            self.inner.roles_for_users(user_ids).await
+        }
+
+        async fn list(&self) -> Result<Vec<Role>, IdmError> {
+            self.inner.list().await
+        }
+
+        async fn set_roles(
+            &self,
+            user_id: Uuid,
+            role_ids: &[Uuid],
+            by: Option<&str>,
+        ) -> Result<(), IdmError> {
+            self.inner.set_roles(user_id, role_ids, by).await
+        }
+    }
+
+    /// 续期 / 切换进行到一半时来撤销全部:两边都做完之后,换出来的那个会话也不能再用。
+    #[tokio::test]
+    async fn revoking_everything_catches_a_rotation_in_flight() {
+        let users = InMemoryUserRepo::new();
+        let sessions: Arc<dyn SessionRepo> = Arc::new(InMemorySessionRepo::new_shared_with(&users));
+        let roles = Arc::new(RevokingRoles {
+            inner: InMemoryRoleRepo::new_shared_with(&users),
+            sessions: Arc::clone(&sessions),
+            armed: AtomicBool::new(false),
+            revocation: Mutex::new(None),
+        });
+        let flow = Flow::assemble(
+            sessions,
+            Arc::<RevokingRoles>::clone(&roles),
+            Arc::new(InMemoryTenantRepo::new_shared_with(&users)),
+            Arc::new(InMemoryMemberRepo::new_shared_with(&users)),
+            Arc::new(users),
+        );
+        let alice = flow.account("alice").await;
+        flow.join(DEFAULT_TENANT_ID, alice, &[]).await;
+        for switching in [false, true] {
+            let outcome = flow.login("alice").await;
+            roles.armed.store(true, Ordering::SeqCst);
+            let rotated = flow.rotate(&outcome, switching).await.unwrap();
+            let revocation = roles.revocation.lock().unwrap().take();
+            let revocation = revocation.expect("换发途中撤销过");
+            revocation.await.expect("撤销任务").unwrap();
+            assert_fails!(
+                flow.service.refresh(&rotated.refresh_token).await,
+                IdmError::Unauthorized
+            );
+        }
+    }
+}
+
+/// 只在 PG 上有意义的:落库的行,和靠行锁造出来的并发竞态。
 #[cfg(feature = "pg-conformance")]
 mod pg_only {
     use std::cell::RefCell;
@@ -993,10 +1114,11 @@ mod pg_only {
     use std::time::Duration as StdDuration;
 
     use idm::{
-        AuthService, DEFAULT_TENANT_ID, FakeHasher, IdmError, LoginEntry, MemberRepo, PgMemberRepo,
-        PgRoleRepo, PgSessionRepo, PgUserRepo, RegisterInput, RoleRepo, RoleScope, SessionRepo,
-        UserRepo,
+        AuthService, ChangePasswordInput, DEFAULT_TENANT_ID, FakeHasher, IdmError, LoginEntry,
+        MemberRepo, PgMemberRepo, PgRoleRepo, PgSessionRepo, PgUserRepo, RegisterInput, RoleRepo,
+        RoleScope, SessionRepo, UserRepo,
     };
+    use sqlx::pool::PoolConnection;
     use sqlx::{PgPool, Postgres, Transaction};
     use time::OffsetDateTime;
     use tokio::task::JoinHandle;
@@ -1130,6 +1252,37 @@ mod pg_only {
             sleep(StdDuration::from_millis(10)).await;
         }
         panic!("任务没有等行锁就结束了:竞态没有造出来");
+    }
+
+    /// 已经有一个任务被 `blocker` 挡住(见 [`start_behind`]),再起第二个,等到它也直接或间接地排上队,或者没等就
+    /// 做完了。`spare`:先占好的连接,起任务前一刻放回去给它用。
+    async fn queue_second<T: Send + 'static>(
+        blocker: &mut Transaction<'_, Postgres>,
+        spare: PoolConnection<Postgres>,
+        task: impl Future<Output = T> + Send + 'static,
+    ) -> JoinHandle<T> {
+        drop(spare);
+        let handle = tokio::spawn(task);
+        while !handle.is_finished() {
+            let queued: i64 = sqlx::query_scalar(
+                "with recursive queued(pid) as ( \
+                   select pid from pg_locks \
+                    where not granted and pg_backend_pid() = any(pg_blocking_pids(pid)) \
+                   union \
+                   select waiting.pid from pg_locks waiting \
+                     join queued on queued.pid = any(pg_blocking_pids(waiting.pid)) \
+                    where not waiting.granted \
+                 ) select count(*) from queued",
+            )
+            .fetch_one(&mut **blocker)
+            .await
+            .unwrap();
+            if queued >= 2 {
+                break;
+            }
+            sleep(StdDuration::from_millis(10)).await;
+        }
+        handle
     }
 
     /// `service` 的每个流程各调了哪些仓储方法,而且每个方法正好执行一条语句。账号 `alice` 是默认租户的成员。
@@ -1432,6 +1585,82 @@ mod pg_only {
                 1
             };
             assert_eq!(stored_sessions(&pool, alice).await.len(), before + created);
+        }
+        Ok(())
+    }
+
+    /// 续期 / 切换已经撤掉旧会话、插好新会话、还没提交的时候来登出全部或改密码:撤销返回之后,刚换出来的那个会话也不能
+    /// 再用 —— 不然拿着别人 refresh token 的人正好在续期,就躲过去了,之后还能一直续下去。
+    #[sqlx::test(migrations = false)]
+    async fn revoking_everything_catches_a_rotation_in_flight(pool: PgPool) -> sqlx::Result<()> {
+        let flow = flow_on(&pool).await;
+        let alice = flow.account("alice").await;
+        flow.join(DEFAULT_TENANT_ID, alice, &[]).await;
+        for (switching, changing_password) in
+            [(false, false), (false, true), (true, false), (true, true)]
+        {
+            let outcome = flow.login("alice").await;
+            let racer = Arc::clone(&flow);
+            let rotation = async move { racer.rotate(&outcome, switching).await };
+            let spare = pool.acquire().await?;
+            // 锁住账号行:两行会话都写好了,停在外键检查上,提交不了
+            let lock_account = "select 1 from users where id = $1 for update";
+            let (mut account, rotation) = start_behind(&pool, lock_account, alice, rotation).await;
+            let revoker = Arc::clone(&flow);
+            let revocation = queue_second(&mut account, spare, async move {
+                if changing_password {
+                    let input = ChangePasswordInput {
+                        current_password: PASSWORD.to_owned(),
+                        new_password: PASSWORD.to_owned(),
+                    };
+                    revoker.service.change_password(alice, input).await
+                } else {
+                    revoker.service.logout_all(alice).await
+                }
+            })
+            .await;
+            assert!(!revocation.is_finished(), "没等在途的换发就返回了");
+            account.rollback().await?;
+
+            let rotated = rotation.await.expect("换发任务").unwrap();
+            revocation.await.expect("撤销任务").unwrap();
+            assert_fails!(
+                flow.service.refresh(&rotated.refresh_token).await,
+                IdmError::Unauthorized
+            );
+            let rows = stored_sessions(&pool, alice).await;
+            assert!(rows.iter().all(|row| row.revoked), "{rows:?}");
+        }
+        Ok(())
+    }
+
+    /// 反过来:登出全部撤到一半(卡在其中一个会话的行锁上)时,拿另一个会话来续期 / 切换 → 等它撤完,`Unauthorized`。
+    #[sqlx::test(migrations = false)]
+    async fn rotation_cannot_slip_past_a_revocation_in_progress(pool: PgPool) -> sqlx::Result<()> {
+        let flow = flow_on(&pool).await;
+        let alice = flow.account("alice").await;
+        flow.join(DEFAULT_TENANT_ID, alice, &[]).await;
+        // 先撤哪一行由扫描顺序定,所以两行轮流卡住
+        for (switching, stuck) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
+            let sessions = [flow.login("alice").await, flow.login("alice").await];
+            let spare = pool.acquire().await?;
+            let revoker = Arc::clone(&flow);
+            let revocation = async move { revoker.service.logout_all(alice).await };
+            let lock_session = "select 1 from sessions where id = $1 for update";
+            let session_id = sessions[stuck].session_id;
+            let (mut session, revocation) =
+                start_behind(&pool, lock_session, session_id, revocation).await;
+            let racer = Arc::clone(&flow);
+            let rotation = queue_second(&mut session, spare, async move {
+                racer.rotate(&sessions[1 - stuck], switching).await
+            })
+            .await;
+            session.rollback().await?;
+
+            revocation.await.expect("撤销任务").unwrap();
+            assert_fails!(rotation.await.expect("换发任务"), IdmError::Unauthorized);
+            let rows = stored_sessions(&pool, alice).await;
+            assert!(rows.iter().all(|row| row.revoked), "{rows:?}");
         }
         Ok(())
     }
