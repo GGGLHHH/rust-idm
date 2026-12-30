@@ -43,7 +43,7 @@ pub use in_memory_session_repo::InMemorySessionRepo;
 pub use in_memory_tenant_repo::InMemoryTenantRepo;
 pub use in_memory_user_repo::InMemoryUserRepo;
 pub use list_page::{ListPage, ListResult, SortDirection};
-pub use member_repo::MemberRepo;
+pub use member_repo::{AccountAccess, MemberRepo};
 pub use outbox_repo::{OutboxRecord, OutboxRepo};
 pub use pg_member_repo::PgMemberRepo;
 pub use pg_outbox_repo::PgOutboxRepo;

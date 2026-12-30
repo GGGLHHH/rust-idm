@@ -9,9 +9,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::list_page::{ListPage, ListResult};
-use super::member_repo::MemberRepo;
+use super::member_repo::{AccountAccess, MemberRepo};
 use super::pg_schema::{MemberRoles, TenantMembers};
-use super::pg_support::MembershipRow;
+use super::pg_support::{AccessRow, MembershipRow};
+use super::role_repo::RoleRepo;
 use super::{event_payload, pg_support};
 use crate::idm_error::IdmError;
 use crate::tenant::{MemberKey, MemberStatus, Membership};
@@ -299,11 +300,9 @@ impl MemberRepo for PgMemberRepo {
 
     #[tracing::instrument(name = "pg.tenant_members.memberships_for_user", skip_all)]
     async fn memberships_for_user(&self, user_id: Uuid) -> Result<Vec<Membership>, IdmError> {
-        // 有效成员关系:成员 active + 租户 active(存活由公共 SELECT 保证);最近用过的在前
         const SQL: &str = concat!(
-            pg_support::membership_select!(),
-            " and m.user_id = $1 and m.status = 'active' and t.status = 'active'",
-            " order by m.last_used_at desc nulls last, t.id"
+            pg_support::effective_memberships!(),
+            pg_support::latest_first!()
         );
         let rows: Vec<MembershipRow> = sqlx::query_as(SQL)
             .bind(user_id)
@@ -311,6 +310,37 @@ impl MemberRepo for PgMemberRepo {
             .await
             .map_err(pg_support::internal)?;
         pg_support::convert_rows(rows)
+    }
+
+    #[tracing::instrument(name = "pg.tenant_members.access_for_user", skip_all)]
+    async fn access_for_user(
+        &self,
+        user_id: Uuid,
+        _roles: &dyn RoleRepo,
+    ) -> Result<AccountAccess, IdmError> {
+        // 左连:一个有效成员关系都没有也要回一行,平台角色照样给。
+        const SQL: &str = concat!(
+            "select ",
+            pg_support::platform_roles!("$1"),
+            " as platform_roles, memberships.* from (select 1) as always left join (",
+            pg_support::effective_memberships!(),
+            ") as memberships on true",
+            pg_support::latest_first!()
+        );
+        let rows: Vec<AccessRow> = sqlx::query_as(SQL)
+            .bind(user_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(pg_support::internal)?;
+        let mut platform_roles: Vec<String> = Vec::new();
+        let mut memberships: Vec<Membership> = Vec::with_capacity(rows.len());
+        for row in rows {
+            platform_roles = row.platform_roles; // 每行都一样
+            if let Some(membership) = row.membership {
+                memberships.push(Membership::try_from(membership)?);
+            }
+        }
+        Ok(AccountAccess::new(platform_roles, memberships))
     }
 
     #[tracing::instrument(name = "pg.tenant_members.touch_last_used", skip_all)]

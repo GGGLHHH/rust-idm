@@ -1,5 +1,5 @@
-//! 会话仓储端口 [`SessionRepo`]、会话实体 [`Session`],和换发会话的进出参([`NewSession`] / [`AccountRepos`] /
-//! [`RotatedSession`] / [`IssuedSession`])。
+//! 会话仓储端口 [`SessionRepo`]、会话实体 [`Session`],和登录 / 换发会话的进出参([`NewSession`] / [`AccountRepos`] /
+//! [`IssuedSession`] / [`RotatedSession`])。
 
 use std::sync::Arc;
 
@@ -65,8 +65,8 @@ impl<'fields> NewSession<'fields> {
     }
 }
 
-/// 换发会话时要一起读写的另外三个仓储。[`SessionRepo`] 的默认实现用它们一步步组合;PG 实现在一条 SQL 里直接读写
-/// 同库的表,不经过它们。
+/// 登录 / 换发会话时要一起读写的另外三个仓储。[`SessionRepo`] 的默认实现用它们一步步组合;PG 实现在一条 SQL 里
+/// 直接读写同库的表,不经过它们。
 #[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct AccountRepos<'repos> {
@@ -148,8 +148,8 @@ impl RotatedSession {
 
 /// 会话仓储端口。
 ///
-/// 换发会话的方法(`rotate` / `switch_tenant`)要读写别的仓储管的表,各有一份只用旧方法组合的**默认实现**:自己实现
-/// 本端口的不写也能用,只是一次换发要调好几次仓储。PG 实现覆盖成一条 SQL。
+/// 登录和换发会话的方法(`enter_latest_tenant` / `enter_tenant` / `rotate` / `switch_tenant`)要读写别的仓储管的表,各有一份
+/// 只用旧方法组合的**默认实现**:自己实现本端口的不写也能用,只是一次要调好几次仓储。PG 实现各覆盖成一条 SQL。
 #[async_trait]
 pub trait SessionRepo: Send + Sync {
     /// 建会话(refresh token 只落 SHA-256 hash,明文不入库)。返回的 `Session.id` 即 JWT `jti`。
@@ -177,6 +177,66 @@ pub trait SessionRepo: Send + Sync {
     /// [`Self::rotate`] / [`Self::switch_tenant`] 的默认实现靠它做轮换闸:拿到 `false` 说明这个 refresh token 已被别人
     /// 用掉,不能再签新会话。
     async fn revoke(&self, session_id: Uuid) -> Result<bool, IdmError>;
+
+    /// **登录进默认租户的原子单元**:进账号最近用过的有效租户([`MemberRepo::memberships_for_user`] 的第一个),记它的
+    /// `last_used_at`,建会话。一个有效的都没有 → 平台上下文的会话(`membership` 为 `None`)。
+    ///
+    /// 挑中之后、记 `last_used_at` 之前刚好被并发移出那个租户(PG 上刚好被停用也是)→ 同样按平台上下文建,不让登录
+    /// 失败。不看账号是否存活:调用方刚验过凭据。
+    async fn enter_latest_tenant(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<IssuedSession, IdmError> {
+        let memberships = repos.members.memberships_for_user(user_id).await?;
+        let membership: Option<Membership> = match memberships.into_iter().next() {
+            None => None,
+            Some(latest) => match repos.members.touch_last_used(latest.key()).await {
+                Ok(()) => Some(latest),
+                Err(IdmError::NotFound) => None,
+                Err(e) => return Err(e),
+            },
+        };
+        let platform_roles = repos.roles.roles_for_user(user_id).await?;
+        let session = self
+            .create(
+                user_id,
+                membership.as_ref().map(|membership| membership.tenant.id),
+                new_session.token_hash,
+                new_session.expires_at,
+                new_session.by,
+            )
+            .await?;
+        Ok(IssuedSession::new(session, platform_roles, membership))
+    }
+
+    /// **登录进指定租户的原子单元**:`member` 是有效成员(成员 active + 租户 active 且未删)→ 记 `last_used_at`、建会话;
+    /// 不是(含刚好被并发移出)→ `None`,什么都不写。
+    async fn enter_tenant(
+        &self,
+        member: MemberKey,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<Option<Session>, IdmError> {
+        if repos.effective_membership(member).await?.is_none() {
+            return Ok(None);
+        }
+        match repos.members.touch_last_used(member).await {
+            Err(IdmError::NotFound) => return Ok(None),
+            other => other?,
+        }
+        let session = self
+            .create(
+                member.user_id,
+                Some(member.tenant_id),
+                new_session.token_hash,
+                new_session.expires_at,
+                new_session.by,
+            )
+            .await?;
+        Ok(Some(session))
+    }
 
     /// **续期的原子单元**:用掉 `token_hash` 的活跃会话,换一个**同租户**的新会话。旧行只标记撤销、不删;账号、平台角色、
     /// 成员关系都重新读;不记 `last_used_at`。按这个顺序判断,任何一条不过都不建新会话:
@@ -318,6 +378,26 @@ impl<T: SessionRepo + ?Sized> SessionRepo for Arc<T> {
         (**self).revoke(session_id).await
     }
 
+    async fn enter_latest_tenant(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<IssuedSession, IdmError> {
+        (**self)
+            .enter_latest_tenant(user_id, new_session, repos)
+            .await
+    }
+
+    async fn enter_tenant(
+        &self,
+        member: MemberKey,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<Option<Session>, IdmError> {
+        (**self).enter_tenant(member, new_session, repos).await
+    }
+
     async fn rotate(
         &self,
         token_hash: &str,
@@ -380,6 +460,26 @@ impl<T: SessionRepo + ?Sized> SessionRepo for Box<T> {
 
     async fn revoke(&self, session_id: Uuid) -> Result<bool, IdmError> {
         (**self).revoke(session_id).await
+    }
+
+    async fn enter_latest_tenant(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<IssuedSession, IdmError> {
+        (**self)
+            .enter_latest_tenant(user_id, new_session, repos)
+            .await
+    }
+
+    async fn enter_tenant(
+        &self,
+        member: MemberKey,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<Option<Session>, IdmError> {
+        (**self).enter_tenant(member, new_session, repos).await
     }
 
     async fn rotate(

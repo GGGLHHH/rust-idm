@@ -1,4 +1,4 @@
-//! 成员仓储端口 [`MemberRepo`](tenant_members + member_roles)。
+//! 成员仓储端口 [`MemberRepo`](tenant_members + member_roles),和登录挑租户的材料 [`AccountAccess`]。
 
 use std::sync::Arc;
 
@@ -6,8 +6,30 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::list_page::{ListPage, ListResult};
+use super::role_repo::RoleRepo;
 use crate::idm_error::IdmError;
 use crate::tenant::{MemberKey, MemberStatus, Membership};
+
+/// 一个账号能进哪里:平台角色 + 有效成员关系([`MemberRepo::access_for_user`])。
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct AccountAccess {
+    /// 存活的平台角色名(按名排序)。
+    pub platform_roles: Vec<String>,
+    /// 有效成员关系,最近用过的在前(同 [`MemberRepo::memberships_for_user`])。
+    pub memberships: Vec<Membership>,
+}
+
+impl AccountAccess {
+    /// 组装(给自己实现 [`MemberRepo`] 的调用方用)。
+    #[must_use]
+    pub fn new(platform_roles: Vec<String>, memberships: Vec<Membership>) -> Self {
+        Self {
+            platform_roles,
+            memberships,
+        }
+    }
+}
 
 /// 成员仓储端口。写方法在自己的事务内同时写 outbox(`tenant.member_added` / `tenant.member_removed` /
 /// `tenant.member_roles_set` / `tenant.member_updated`,payload 都带 `tenant_id` 和 `user_id`,
@@ -60,6 +82,20 @@ pub trait MemberRepo: Send + Sync {
     /// 再按租户 id 升序 —— 第一个就是登录默认进入的租户。返回 `Vec`:从数据库取回、调用方要按位置取
     /// 第一个(指南「Iterators vs. owned collections」例外)。
     async fn memberships_for_user(&self, user_id: Uuid) -> Result<Vec<Membership>, IdmError>;
+
+    /// 账号的平台角色(口径同 [`RoleRepo::roles_for_user`])+ [`Self::memberships_for_user`],一次读齐:登录时交给消费方
+    /// 挑进哪里。
+    ///
+    /// `roles` 给默认实现用(分两次查);PG 实现覆盖成一条 SQL,直接读同库的角色表。
+    async fn access_for_user(
+        &self,
+        user_id: Uuid,
+        roles: &dyn RoleRepo,
+    ) -> Result<AccountAccess, IdmError> {
+        let platform_roles = roles.roles_for_user(user_id).await?;
+        let memberships = self.memberships_for_user(user_id).await?;
+        Ok(AccountAccess::new(platform_roles, memberships))
+    }
 
     /// 记录"刚进入该租户"(登录 / 切换):last_used_at = now。不发事件。不是成员 / 租户已软删 → `NotFound`。
     async fn touch_last_used(&self, member: MemberKey) -> Result<(), IdmError>;
@@ -115,6 +151,14 @@ impl<T: MemberRepo + ?Sized> MemberRepo for Arc<T> {
         (**self).memberships_for_user(user_id).await
     }
 
+    async fn access_for_user(
+        &self,
+        user_id: Uuid,
+        roles: &dyn RoleRepo,
+    ) -> Result<AccountAccess, IdmError> {
+        (**self).access_for_user(user_id, roles).await
+    }
+
     async fn touch_last_used(&self, member: MemberKey) -> Result<(), IdmError> {
         (**self).touch_last_used(member).await
     }
@@ -168,6 +212,14 @@ impl<T: MemberRepo + ?Sized> MemberRepo for Box<T> {
 
     async fn memberships_for_user(&self, user_id: Uuid) -> Result<Vec<Membership>, IdmError> {
         (**self).memberships_for_user(user_id).await
+    }
+
+    async fn access_for_user(
+        &self,
+        user_id: Uuid,
+        roles: &dyn RoleRepo,
+    ) -> Result<AccountAccess, IdmError> {
+        (**self).access_for_user(user_id, roles).await
     }
 
     async fn touch_last_used(&self, member: MemberKey) -> Result<(), IdmError> {

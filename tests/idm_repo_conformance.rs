@@ -4317,6 +4317,200 @@ mod idm_tenant_contract {
         assert_eq!(found, Some(issued.session));
     }
 
+    /// 让 `member` 不再是有效成员的几种办法,各用一个新租户;返回 (说明, 成员键)。
+    async fn ineffective_members(repos: &Repos, user_id: Uuid) -> Vec<(&'static str, MemberKey)> {
+        let mut cases: Vec<(&'static str, MemberKey)> = Vec::new();
+        for case in ["stranger", "inactive", "removed", "suspended", "deleted"] {
+            let fields = NewTenant {
+                slug: case,
+                name: case,
+            };
+            let tenant_id = repos.tenants.create(fields, None).await.unwrap().id;
+            let member = MemberKey { tenant_id, user_id };
+            if case != "stranger" {
+                repos.members.add(member, &[], None).await.unwrap();
+            }
+            match case {
+                "inactive" => {
+                    let status = MemberStatus::Inactive;
+                    let written = repos.members.set_status(member, status, None).await;
+                    written.unwrap();
+                }
+                "removed" => repos.members.remove(member, None).await.unwrap(),
+                "suspended" => {
+                    let status = TenantStatus::Suspended;
+                    let written = repos.tenants.set_status(tenant_id, status, None).await;
+                    written.unwrap();
+                }
+                "deleted" => {
+                    let written = repos.tenants.soft_delete(tenant_id, None).await;
+                    written.unwrap();
+                }
+                _ => {}
+            }
+            cases.push((case, member));
+        }
+        let nowhere = MemberKey {
+            tenant_id: Uuid::now_v7(),
+            user_id,
+        };
+        cases.push(("no such tenant", nowhere));
+        cases
+    }
+
+    /// `enter_latest_tenant`:进 `memberships_for_user` 的第一个,交回的平台角色和成员关系就是各仓储读得到的那些
+    /// (`last_used_at` 是进入之前的值),之后才记上;一个有效的都没有 → 平台上下文的会话。
+    pub(crate) async fn enter_latest_tenant_picks_the_first_effective_one(repos: Repos) {
+        let (alice, [acme, beta]) = account_in_two_tenants(&repos).await;
+        ineffective_members(&repos, alice).await;
+        let sessions = &repos.sessions;
+        let now = OffsetDateTime::now_utc();
+        let expires_at = now + Duration::hours(1);
+        let key = |tenant_id: Uuid| MemberKey {
+            tenant_id,
+            user_id: alice,
+        };
+        let enter = async |token_hash: &str| {
+            let first = repos.members.memberships_for_user(alice).await.unwrap();
+            let first = first.into_iter().next();
+            let new_session = NewSession::new(token_hash, expires_at, Some("login"));
+            let issued = sessions
+                .enter_latest_tenant(alice, new_session, account_repos(&repos))
+                .await
+                .unwrap();
+            assert_eq!(issued.platform_roles, ["auditor", "operator"]);
+            assert_eq!(issued.membership, first, "进的是第一个有效的");
+            let tenant_id = first.map(|membership| membership.tenant.id);
+            assert_eq!(issued.session.tenant_id, tenant_id);
+            assert_eq!(issued.session.user_id, alice);
+            let found = sessions.find_active(token_hash, now).await.unwrap();
+            assert_eq!(found, Some(issued.session));
+            tenant_id
+        };
+        let used_at = async |tenant_id: Uuid| {
+            let membership = repos.members.get(key(tenant_id)).await.unwrap();
+            membership.unwrap().last_used_at
+        };
+
+        // 都没用过 → 租户 id 小的;进过之后它最近,再登录还是它、再记一次
+        assert_eq!(enter("s1").await, Some(acme));
+        let first_used_at = used_at(acme).await;
+        assert!(first_used_at.is_some());
+        assert_eq!(used_at(beta).await, None);
+        tick().await;
+        assert_eq!(enter("s2").await, Some(acme));
+        assert!(used_at(acme).await > first_used_at);
+        // 换了最近的
+        tick().await;
+        repos.members.touch_last_used(key(beta)).await.unwrap();
+        tick().await;
+        assert_eq!(enter("s3").await, Some(beta));
+        // 有效的一个个没了
+        repos.members.remove(key(beta), None).await.unwrap();
+        assert_eq!(enter("s4").await, Some(acme));
+        let inactive = MemberStatus::Inactive;
+        let written = repos.members.set_status(key(acme), inactive, None).await;
+        written.unwrap();
+        assert_eq!(enter("s5").await, None);
+
+        // 从没有过成员关系、也没有平台角色
+        let new_user = NewUser {
+            username: "bob",
+            password_hash: "h",
+            ..NewUser::default()
+        };
+        let bob = repos.users.create(new_user, None).await.unwrap().id;
+        let new_session = NewSession::new("bob", expires_at, None);
+        let issued = sessions
+            .enter_latest_tenant(bob, new_session, account_repos(&repos))
+            .await
+            .unwrap();
+        assert_eq!(issued.session.tenant_id, None);
+        assert!(issued.platform_roles.is_empty() && issued.membership.is_none());
+    }
+
+    /// `enter_tenant`:有效成员 → 记 `last_used_at` + 建会话;不是(没加入 / 停用 / 移出 / 租户停用 / 已删 / 不存在)→
+    /// `None`,会话没建、`last_used_at` 没记。
+    pub(crate) async fn enter_tenant_only_admits_effective_members(repos: Repos) {
+        let (alice, [acme, beta]) = account_in_two_tenants(&repos).await;
+        let sessions = &repos.sessions;
+        let now = OffsetDateTime::now_utc();
+        let new_session = NewSession::new("entered", now + Duration::hours(1), None);
+        for (case, member) in ineffective_members(&repos, alice).await {
+            let refused = sessions
+                .enter_tenant(member, new_session, account_repos(&repos))
+                .await
+                .unwrap();
+            assert_eq!(refused, None, "{case}");
+            assert_eq!(sessions.find_active("entered", now).await.unwrap(), None);
+            if let Some(membership) = repos.members.get(member).await.unwrap() {
+                assert_eq!(membership.last_used_at, None, "{case}");
+            }
+        }
+
+        let in_beta = MemberKey {
+            tenant_id: beta,
+            user_id: alice,
+        };
+        let entered = sessions
+            .enter_tenant(in_beta, new_session, account_repos(&repos))
+            .await
+            .unwrap()
+            .expect("有效成员进得去");
+        assert_eq!((entered.user_id, entered.tenant_id), (alice, Some(beta)));
+        let found = sessions.find_active("entered", now).await.unwrap();
+        assert_eq!(found, Some(entered));
+        let memberships = repos.members.memberships_for_user(alice).await.unwrap();
+        assert_eq!(tenant_ids(&memberships), [beta, acme], "刚进的排最前");
+        assert!(memberships[0].last_used_at.is_some());
+        assert_eq!(memberships[1].last_used_at, None);
+    }
+
+    /// `access_for_user` = `roles_for_user` + `memberships_for_user`,一次读齐:只有平台角色、只有成员关系、都没有、
+    /// 账号不存在都对。
+    pub(crate) async fn access_for_user_matches_the_separate_reads(repos: Repos) {
+        let (alice, [acme, beta]) = account_in_two_tenants(&repos).await;
+        ineffective_members(&repos, alice).await;
+        let in_beta = MemberKey {
+            tenant_id: beta,
+            user_id: alice,
+        };
+        repos.members.touch_last_used(in_beta).await.unwrap();
+        let mut user_ids = vec![alice, Uuid::now_v7()];
+        for username in ["member_only", "platform_only", "nobody"] {
+            let new_user = NewUser {
+                username,
+                password_hash: "h",
+                ..NewUser::default()
+            };
+            user_ids.push(repos.users.create(new_user, None).await.unwrap().id);
+        }
+        let member_only = MemberKey {
+            tenant_id: acme,
+            user_id: user_ids[2],
+        };
+        repos.members.add(member_only, &[], None).await.unwrap();
+        let catalog = repos.roles.list().await.unwrap();
+        let auditor = catalog.iter().find(|role| role.name == "auditor").unwrap();
+        let grant = RoleGrant {
+            user_id: user_ids[3],
+            role_id: auditor.id,
+        };
+        repos.roles.grant(grant, None).await.unwrap();
+
+        let mut sizes: Vec<(usize, usize)> = Vec::new();
+        for user_id in user_ids {
+            let access = repos.members.access_for_user(user_id, &repos.roles).await;
+            let access = access.unwrap();
+            let platform_roles = repos.roles.roles_for_user(user_id).await.unwrap();
+            assert_eq!(access.platform_roles, platform_roles);
+            let memberships = repos.members.memberships_for_user(user_id).await.unwrap();
+            assert_eq!(access.memberships, memberships, "内容和先后都一样");
+            sizes.push((platform_roles.len(), memberships.len()));
+        }
+        assert_eq!(sizes, [(2, 2), (0, 0), (0, 1), (1, 0), (0, 0)]);
+    }
+
     /// `find_with_roles` = `find_by_id` + `roles_for_user`,一次读齐:账号各列一致、角色只算平台作用域并按名排序、
     /// 没有角色为空;不存在 / 已注销 → `NotFound`(哪怕还留着角色授予)。
     pub(crate) async fn find_with_roles_reads_user_and_platform_roles(repos: Repos) {
@@ -4728,6 +4922,9 @@ mod idm_tenant_contract {
         find_with_roles_reads_user_and_platform_roles,
         rotate_hands_back_the_identity_it_read,
         switch_tenant_hands_back_the_identity_it_read,
+        enter_latest_tenant_picks_the_first_effective_one,
+        enter_tenant_only_admits_effective_members,
+        access_for_user_matches_the_separate_reads,
     );
 }
 
@@ -5255,6 +5452,75 @@ mod pg {
         }
         let expected: Vec<Uuid> = (1..=25).map(Uuid::from_u128).collect();
         assert_eq!(seen, expected);
+        Ok(())
+    }
+
+    /// 登录 / 换发会话各是一条语句:最后一步建会话失败(这里用撞上唯一索引的 token hash 造),前面记的 `last_used_at`、
+    /// 撤的旧会话一起回滚 —— 旧会话还能用,重试就成功。
+    #[sqlx::test(migrations = false)]
+    async fn pg_failed_session_write_leaves_nothing_behind(pool: PgPool) -> sqlx::Result<()> {
+        use idm::{
+            AccountRepos, DEFAULT_TENANT_ID, IdmError, MemberRepo, NewSession, SessionRepo,
+            UserRepo,
+        };
+        use time::{Duration, OffsetDateTime};
+
+        bootstrap_idm(&pool)
+            .await
+            .expect("bootstrap idm schema + 跑 migrations");
+        let users = PgUserRepo::new(pool.clone());
+        let sessions = PgSessionRepo::new(pool.clone());
+        let roles = PgRoleRepo::new(pool.clone());
+        let members = PgMemberRepo::new(pool.clone());
+        let new_user = NewUser {
+            username: "alice",
+            password_hash: "h",
+            ..NewUser::default()
+        };
+        let alice = users.create(new_user, None).await.unwrap().id;
+        let member = MemberKey {
+            tenant_id: DEFAULT_TENANT_ID,
+            user_id: alice,
+        };
+        members.add(member, &[], None).await.unwrap();
+        let now = OffsetDateTime::now_utc();
+        let expires_at = now + Duration::hours(1);
+        let tenant_id = Some(DEFAULT_TENANT_ID);
+        for token_hash in ["old", "taken"] {
+            let created = sessions.create(alice, tenant_id, token_hash, expires_at, None);
+            created.await.unwrap();
+        }
+        let repos = AccountRepos::new(&users, &roles, &members);
+        let taken = NewSession::new("taken", expires_at, None);
+
+        let failures = [
+            sessions
+                .enter_latest_tenant(alice, taken, repos)
+                .await
+                .err(),
+            sessions.enter_tenant(member, taken, repos).await.err(),
+            sessions.rotate("old", now, taken, repos).await.err(),
+            sessions
+                .switch_tenant("old", now, member, taken, repos)
+                .await
+                .err(),
+        ];
+        for failure in failures {
+            assert!(
+                matches!(failure, Some(IdmError::Internal(_))),
+                "{failure:?}"
+            );
+        }
+        let membership = members.get(member).await.unwrap().unwrap();
+        assert_eq!(membership.last_used_at, None);
+        let rows: i64 = sqlx::query_scalar("select count(*) from sessions")
+            .fetch_one(&pool)
+            .await?;
+        assert_eq!(rows, 2);
+
+        let fresh = NewSession::new("fresh", expires_at, None);
+        let rotated = sessions.rotate("old", now, fresh, repos).await.unwrap();
+        assert_eq!(rotated.issued.session.tenant_id, tenant_id);
         Ok(())
     }
 

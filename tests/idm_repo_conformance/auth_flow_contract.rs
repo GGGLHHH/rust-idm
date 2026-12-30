@@ -987,19 +987,81 @@ both_backends!(
 /// 只在 PG 上有意义的:落库的行,和并发竞态(内存仓储的方法中途不让出执行权,交错不出来)。
 #[cfg(feature = "pg-conformance")]
 mod pg_only {
+    use std::cell::RefCell;
     use std::future::Future;
-    use std::sync::Arc;
+    use std::sync::{Arc, Once};
     use std::time::Duration as StdDuration;
 
-    use idm::{DEFAULT_TENANT_ID, IdmError, LoginEntry, RegisterInput, RoleScope};
+    use idm::{
+        AuthService, DEFAULT_TENANT_ID, FakeHasher, IdmError, LoginEntry, MemberRepo, PgMemberRepo,
+        PgRoleRepo, PgSessionRepo, PgUserRepo, RegisterInput, RoleRepo, RoleScope, SessionRepo,
+        UserRepo,
+    };
     use sqlx::{PgPool, Postgres, Transaction};
     use time::OffsetDateTime;
     use tokio::task::JoinHandle;
     use tokio::time::sleep;
+    use tracing::span::{Attributes, Id, Record};
+    use tracing::{Event, Metadata, Subscriber, callsite, subscriber};
     use uuid::Uuid;
 
     use super::{Clock as _, Flow, PASSWORD, REFRESH_TTL, key, login_input};
     use crate::pg::bootstrap_idm;
+
+    /// 一段流程里调了哪些仓储方法(`pg.*` span 名,按先后)、一共执行了几条 SQL(sqlx 每条语句记一个事件)。
+    #[derive(Debug, Default, PartialEq)]
+    struct DatabaseCalls {
+        methods: Vec<&'static str>,
+        statements: usize,
+    }
+
+    thread_local! {
+        /// 本线程正在数的;`None` = 没在数。每个用例一个线程、单线程运行时,收得全,也不会和别的用例串。
+        static CALLS: RefCell<Option<DatabaseCalls>> = const { RefCell::new(None) };
+    }
+
+    /// 往 [`CALLS`] 里记的 tracing 订阅者。**得装成全局的**:线程级的(`set_default`)会漏 —— 别的测试线程先碰到
+    /// 某个 span 时,tracing 按那个线程(没有订阅者)把它缓存成「没人要」。
+    struct CallRecorder;
+
+    impl CallRecorder {
+        fn record_with(&self, update: impl FnOnce(&mut DatabaseCalls)) {
+            CALLS.with_borrow_mut(|calls| calls.as_mut().map(update));
+        }
+    }
+
+    impl Subscriber for CallRecorder {
+        fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+            metadata.name().starts_with("pg.") || metadata.target() == "sqlx::query"
+        }
+
+        fn new_span(&self, attributes: &Attributes<'_>) -> Id {
+            let name = attributes.metadata().name();
+            self.record_with(|calls| calls.methods.push(name));
+            Id::from_u64(1)
+        }
+
+        fn event(&self, _event: &Event<'_>) {
+            self.record_with(|calls| calls.statements += 1);
+        }
+
+        fn record(&self, _span: &Id, _values: &Record<'_>) {}
+        fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+        fn enter(&self, _span: &Id) {}
+        fn exit(&self, _span: &Id) {}
+    }
+
+    /// 跑 `task`,数它碰了几次数据库。
+    async fn count_calls<T>(task: impl Future<Output = T>) -> (T, DatabaseCalls) {
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            subscriber::set_global_default(CallRecorder).expect("只有这里装全局订阅者");
+            callsite::rebuild_interest_cache(); // 装之前就碰到过的 span 重新登记一遍
+        });
+        CALLS.set(Some(DatabaseCalls::default()));
+        let output = task.await;
+        (output, CALLS.take().unwrap_or_default())
+    }
 
     /// `sessions` 的一行。
     #[derive(Debug, sqlx::FromRow)]
@@ -1068,6 +1130,95 @@ mod pg_only {
             sleep(StdDuration::from_millis(10)).await;
         }
         panic!("任务没有等行锁就结束了:竞态没有造出来");
+    }
+
+    /// `service` 的每个流程各调了哪些仓储方法,而且每个方法正好执行一条语句。账号 `alice` 是默认租户的成员。
+    async fn assert_flow_calls<U, S, R, M>(service: &AuthService<U, S, R, M>, alice: Uuid)
+    where
+        U: UserRepo,
+        S: SessionRepo,
+        R: RoleRepo,
+        M: MemberRepo,
+    {
+        /// 每个仓储方法正好执行一条语句。
+        fn one_statement_each(methods: &[&'static str]) -> DatabaseCalls {
+            DatabaseCalls {
+                methods: methods.to_vec(),
+                statements: methods.len(),
+            }
+        }
+
+        let (session, calls) = count_calls(service.login(login_input("alice"))).await;
+        let session = session.unwrap();
+        assert_eq!(session.tenant_id, Some(DEFAULT_TENANT_ID));
+        let methods = [
+            "pg.users.find_by_identifier",
+            "pg.sessions.enter_latest_tenant",
+        ];
+        assert_eq!(calls, one_statement_each(&methods));
+
+        for (entry, last_method) in [
+            (
+                LoginEntry::Tenant(DEFAULT_TENANT_ID),
+                "pg.sessions.enter_tenant",
+            ),
+            (LoginEntry::Platform, "pg.sessions.create"),
+        ] {
+            let login = service.login_with(login_input("alice"), |_| Some(entry));
+            let (outcome, calls) = count_calls(login).await;
+            outcome.unwrap();
+            let methods = [
+                "pg.users.find_by_identifier",
+                "pg.tenant_members.access_for_user",
+                last_method,
+            ];
+            assert_eq!(calls, one_statement_each(&methods));
+        }
+
+        let (view, calls) = count_calls(service.me(alice)).await;
+        assert_eq!(view.unwrap().id, alice);
+        assert_eq!(calls, one_statement_each(&["pg.users.find_with_roles"]));
+
+        let refresh = service.refresh(&session.refresh_token);
+        let (session, calls) = count_calls(refresh).await;
+        let session = session.unwrap();
+        assert_eq!(calls, one_statement_each(&["pg.sessions.rotate"]));
+
+        let member = key(DEFAULT_TENANT_ID, alice);
+        let switch = service.switch_tenant(&session.refresh_token, member);
+        let (session, calls) = count_calls(switch).await;
+        assert_eq!(session.unwrap().tenant_id, Some(DEFAULT_TENANT_ID));
+        assert_eq!(calls, one_statement_each(&["pg.sessions.switch_tenant"]));
+    }
+
+    /// 每个流程碰几次数据库 —— 合并过的往返不许悄悄涨回去。仓储包成 `Arc<dyn …>` 和 `Box<dyn …>` 各跑一遍:转发实现
+    /// 漏了哪个方法,就会退回默认实现、一步步查,结果对、不报错,只有这里看得出来。
+    #[sqlx::test(migrations = false)]
+    async fn flows_take_few_statements(pool: PgPool) -> sqlx::Result<()> {
+        let flow = flow_on(&pool).await;
+        let alice = flow.account("alice").await;
+        flow.join(DEFAULT_TENANT_ID, alice, &[]).await;
+        assert_flow_calls(&flow.service, alice).await;
+
+        let users: Box<dyn UserRepo> = Box::new(PgUserRepo::new(pool.clone()));
+        let sessions: Box<dyn SessionRepo> = Box::new(PgSessionRepo::new(pool.clone()));
+        let roles: Box<dyn RoleRepo> = Box::new(PgRoleRepo::new(pool.clone()));
+        let members: Box<dyn MemberRepo> = Box::new(PgMemberRepo::new(pool.clone()));
+        let boxed = AuthService::builder(users, sessions, roles, members)
+            .hs256_secret("secret")
+            .unwrap()
+            .hasher(FakeHasher)
+            .build();
+        assert_flow_calls(&boxed, alice).await;
+
+        let boxed: Box<dyn RoleRepo> = Box::new(PgRoleRepo::new(pool));
+        for calls in [
+            count_calls(boxed.roles_for_users(&[alice])).await.1,
+            count_calls(flow.roles.roles_for_users(&[alice])).await.1,
+        ] {
+            assert_eq!(calls.methods, ["pg.roles.roles_for_users"]);
+        }
+        Ok(())
     }
 
     /// 续期 / 切换把旧行标成已撤销、**不删**(保留多久由消费方的清理任务定),另插一行新的;库里只有 refresh 的
@@ -1188,6 +1339,38 @@ mod pg_only {
         assert_fails!(switch.await.expect("切换任务"), IdmError::Forbidden);
         assert_eq!(stored_sessions(&pool, alice).await.len(), 1);
         assert!(flow.take_active(&outcome).await, "原会话不动");
+        Ok(())
+    }
+
+    /// 登录挑中的租户刚好把人停用:停用在前,登录就进不去 —— `login` 按平台上下文进,`login_with` → `Forbidden`。
+    #[sqlx::test(migrations = false)]
+    async fn login_racing_a_member_deactivation(pool: PgPool) -> sqlx::Result<()> {
+        let flow = flow_on(&pool).await;
+        for (username, choosing) in [("alice", false), ("bob", true)] {
+            let user_id = flow.account(username).await;
+            flow.join(DEFAULT_TENANT_ID, user_id, &[]).await;
+            let racer = Arc::clone(&flow);
+            let login = async move {
+                let input = login_input(username);
+                if choosing {
+                    let entry = LoginEntry::Tenant(DEFAULT_TENANT_ID);
+                    racer.service.login_with(input, |_| Some(entry)).await
+                } else {
+                    racer.service.login(input).await
+                }
+            };
+            let deactivate = "update tenant_members set status = 'inactive' where user_id = $1";
+            let (deactivation, login) = start_behind(&pool, deactivate, user_id, login).await;
+            deactivation.commit().await?;
+            let login = login.await.expect("登录任务");
+            if choosing {
+                assert_fails!(login, IdmError::Forbidden);
+                assert!(stored_sessions(&pool, user_id).await.is_empty());
+            } else {
+                assert_eq!(login.unwrap().tenant_id, None);
+            }
+            assert_eq!(flow.last_used_at(DEFAULT_TENANT_ID, user_id).await, None);
+        }
         Ok(())
     }
 

@@ -1,10 +1,13 @@
 //! [`SessionRepo`] 的 Postgres 实现(sessions)—— sea-query 构建 + sqlx 执行。
 //! 约定(连接、事务、outbox)与共用的件见 [`pg_support`](super::pg_support)。
 //!
-//! 换发会话(`rotate` / `switch_tenant`)各是**一条语句**:几步写在同一条 SQL 的 `with` 里,后一步从前一步的
-//! `returning` 取行 —— 前一步没改到行,后一步就什么都不做。一次往返、一次提交,行锁只从改到那一行持到提交。
-//! 几步共用语句开始时的快照,而改行时 PG 会等并发事务提交、再按最新的行重新判断 `where`:两个请求抢同一个会话,
-//! 后到的看到它已撤销、改到 0 行。
+//! 登录和换发会话(`enter_latest_tenant` / `enter_tenant` / `rotate` / `switch_tenant`)各是**一条语句**:几步写在同一条
+//! SQL 的 `with` 里,后一步从前一步的 `returning` 取行 —— 前一步没改到行,后一步就什么都不做。一次往返、一次提交,
+//! 行锁只从改到那一行持到提交。
+//!
+//! 几步共用语句开始时的快照,而改行时 PG 会等并发事务提交、再按**最新的行**重新判断 `where`。所以改行的 `where` 里重复写
+//! 一遍状态不是多余:两个请求抢同一个会话,后到的看到它已撤销、改到 0 行;记 `last_used_at` 时成员刚被移出 / 停用,也改到
+//! 0 行。
 
 use async_trait::async_trait;
 use sea_query::{Expr, ExprTrait, PostgresQueryBuilder, Query};
@@ -16,13 +19,50 @@ use uuid::Uuid;
 
 use super::pg_schema::Sessions;
 use super::pg_support;
-use super::pg_support::MembershipRow;
+use super::pg_support::AccessRow;
 use super::session_repo::{
     AccountRepos, IssuedSession, NewSession, RotatedSession, Session, SessionRepo,
 };
 use super::user_repo::User;
 use crate::idm_error::IdmError;
 use crate::tenant::{MemberKey, Membership};
+
+/// 登录进默认租户:挑最近用过的有效成员关系 → 记它的 `last_used_at` → 建会话(没得挑 / 没记上 → 平台上下文)。总是 1 行。
+/// `$1` 账号,`$2` 现在(`last_used_at`),`$3` 新会话 id,`$4` token hash,`$5` 到期时刻,`$6` 审计主体。
+const ENTER_LATEST_TENANT: &str = concat!(
+    "with latest as (
+  ",
+    pg_support::effective_memberships!(),
+    pg_support::latest_first!(),
+    " limit 1
+), entered as (
+  update tenant_members set last_used_at = $2
+    from latest
+   where tenant_members.tenant_id = latest.id and tenant_members.user_id = $1
+     and tenant_members.status = 'active'
+  returning tenant_members.tenant_id
+), issued as (
+  insert into sessions (id, user_id, tenant_id, token_hash, expires_at, created_by, updated_by)
+  values ($3, $1, (select tenant_id from entered), $4, $5, $6, $6)
+)
+select ",
+    pg_support::platform_roles!("$1"),
+    " as platform_roles, latest.*
+  from (select 1) as always
+  left join latest on latest.id = (select tenant_id from entered)"
+);
+
+/// 进指定的租户:是有效成员才记 `last_used_at` → 建会话。不是 → 插入 0 行。
+/// `$1` 租户,`$2` 账号,`$3` 现在(`last_used_at`),`$4` 新会话 id,`$5` token hash,`$6` 到期时刻,`$7` 审计主体。
+const ENTER_TENANT: &str = "with entered as (
+  update tenant_members m set last_used_at = $3
+    from tenants t
+   where m.tenant_id = $1 and m.user_id = $2 and m.status = 'active'
+     and t.id = m.tenant_id and t.status = 'active' and t.deleted_at is null
+  returning m.tenant_id, m.user_id
+)
+insert into sessions (id, user_id, tenant_id, token_hash, expires_at, created_by, updated_by)
+select $4, user_id, tenant_id, $5, $6, $7, $7 from entered";
 
 /// 会话主人的身份:账号(`u`)、平台角色、成员关系(`m` / `t`)。读回见 [`IdentityRow`]。
 macro_rules! identity_columns {
@@ -66,8 +106,6 @@ select identity.*, exists (select 1 from issued) as issued from identity"#
 );
 
 /// 切换租户:查会话和主人的身份 → 全部有效才记 `last_used_at` → 撤销旧会话 → 建新会话。没有活跃会话 → 0 行。
-/// `entered` 里对 `tenant_members.status` 的判断看着和 `identity` 重复,其实不是:改行要等并发事务,等到之后按**最新的**
-/// 成员行再判断一次,这期间刚被停用就改到 0 行。
 /// `$1` 旧 token hash,`$2` 判断过期的时刻,`$3` 目标租户,`$4` 调用方的账号,`$5` 现在(`last_used_at` 和撤销时刻),
 /// `$6` 新会话 id,`$7` 新 token hash,`$8` 新会话到期时刻,`$9` 审计主体。
 ///
@@ -154,23 +192,18 @@ impl From<AccountRow> for User {
     }
 }
 
-/// `identity_columns!` 的读回。账号和成员关系都是左连出来的:账号已注销 / 不是成员 / 租户已删时那一半全是空列 → `None`。
+/// `identity_columns!` 的读回。账号也是左连出来的:已注销时那些列全空 → `None`。
 struct IdentityRow {
     account: Option<AccountRow>,
-    platform_roles: Vec<String>,
-    membership: Option<MembershipRow>,
+    access: AccessRow,
 }
 
 impl FromRow<'_, PgRow> for IdentityRow {
     fn from_row(row: &PgRow) -> sqlx::Result<Self> {
         let account_id: Option<Uuid> = row.try_get("account_id")?;
-        let member_status: Option<&str> = row.try_get("member_status")?;
         Ok(Self {
             account: account_id.map(|_| AccountRow::from_row(row)).transpose()?,
-            platform_roles: row.try_get("platform_roles")?,
-            membership: member_status
-                .map(|_| MembershipRow::from_row(row))
-                .transpose()?,
+            access: AccessRow::from_row(row)?,
         })
     }
 }
@@ -287,6 +320,62 @@ impl SessionRepo for PgSessionRepo {
         Ok(result.rows_affected() == 1)
     }
 
+    #[tracing::instrument(name = "pg.sessions.enter_latest_tenant", skip_all)]
+    async fn enter_latest_tenant(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        _repos: AccountRepos<'_>,
+    ) -> Result<IssuedSession, IdmError> {
+        let id = Uuid::now_v7();
+        let row: AccessRow = sqlx::query_as(ENTER_LATEST_TENANT)
+            .bind(user_id)
+            .bind(OffsetDateTime::now_utc())
+            .bind(id)
+            .bind(new_session.token_hash)
+            .bind(new_session.expires_at)
+            .bind(new_session.by)
+            .fetch_one(&self.pool)
+            .await
+            .map_err(pg_support::map_fk_not_found)?;
+        let membership: Option<Membership> =
+            row.membership.map(Membership::try_from).transpose()?;
+        let session = Session {
+            id,
+            user_id,
+            tenant_id: membership.as_ref().map(|membership| membership.tenant.id),
+        };
+        Ok(IssuedSession::new(session, row.platform_roles, membership))
+    }
+
+    #[tracing::instrument(name = "pg.sessions.enter_tenant", skip_all)]
+    async fn enter_tenant(
+        &self,
+        member: MemberKey,
+        new_session: NewSession<'_>,
+        _repos: AccountRepos<'_>,
+    ) -> Result<Option<Session>, IdmError> {
+        let MemberKey { tenant_id, user_id } = member;
+        let id = Uuid::now_v7();
+        let result = sqlx::query(ENTER_TENANT)
+            .bind(tenant_id)
+            .bind(user_id)
+            .bind(OffsetDateTime::now_utc())
+            .bind(id)
+            .bind(new_session.token_hash)
+            .bind(new_session.expires_at)
+            .bind(new_session.by)
+            .execute(&self.pool)
+            .await
+            .map_err(pg_support::map_fk_not_found)?;
+        let session = Session {
+            id,
+            user_id,
+            tenant_id: Some(tenant_id),
+        };
+        Ok((result.rows_affected() == 1).then_some(session))
+    }
+
     #[tracing::instrument(name = "pg.sessions.rotate", skip_all)]
     async fn rotate(
         &self,
@@ -313,8 +402,11 @@ impl SessionRepo for PgSessionRepo {
         if !issued {
             return Err(IdmError::Unauthorized); // 账号还在而没建出来 = 成员关系失效
         }
-        let membership: Option<Membership> =
-            identity.membership.map(Membership::try_from).transpose()?;
+        let AccessRow {
+            platform_roles,
+            membership,
+        } = identity.access;
+        let membership: Option<Membership> = membership.map(Membership::try_from).transpose()?;
         let session = Session {
             id,
             user_id: user.id,
@@ -322,7 +414,7 @@ impl SessionRepo for PgSessionRepo {
         };
         Ok(RotatedSession::new(
             user,
-            IssuedSession::new(session, identity.platform_roles, membership),
+            IssuedSession::new(session, platform_roles, membership),
         ))
     }
 
@@ -354,11 +446,11 @@ impl SessionRepo for PgSessionRepo {
         if row.owner_id != member.user_id {
             return Err(IdmError::Unauthorized);
         }
-        let membership: Option<Membership> = row
-            .identity
-            .membership
-            .map(Membership::try_from)
-            .transpose()?;
+        let AccessRow {
+            platform_roles,
+            membership,
+        } = row.identity.access;
+        let membership: Option<Membership> = membership.map(Membership::try_from).transpose()?;
         let membership = membership
             .filter(Membership::is_effective)
             .ok_or(IdmError::Forbidden)?;
@@ -376,7 +468,7 @@ impl SessionRepo for PgSessionRepo {
         };
         Ok(RotatedSession::new(
             user,
-            IssuedSession::new(session, row.identity.platform_roles, Some(membership)),
+            IssuedSession::new(session, platform_roles, Some(membership)),
         ))
     }
 

@@ -10,7 +10,8 @@
 use sea_query::{Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query};
 use sea_query_sqlx::SqlxBinder;
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, PgExecutor, Postgres, Transaction};
+use sqlx::postgres::PgRow;
+use sqlx::{AssertSqlSafe, FromRow, PgExecutor, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -165,6 +166,25 @@ where t.deleted_at is null"
 // `macro_rules!` 按文本顺序可见、跨不了模块;重新导出成路径才能让 `pg_member_repo` 写 `pg_support::membership_select!()`。
 pub(super) use membership_select;
 
+/// 账号 `$1` 的**有效**成员关系:成员 active + 租户 active(未删由公共 SELECT 保证)。要排序接 [`latest_first!`]。
+macro_rules! effective_memberships {
+    () => {
+        concat!(
+            $crate::repo::pg_support::membership_select!(),
+            " and m.user_id = $1 and m.status = 'active' and t.status = 'active'"
+        )
+    };
+}
+pub(super) use effective_memberships;
+
+/// 最近用过的在前(从没用过的最后),再按租户 id —— 第一个就是登录默认进入的租户。用的是读回列的名字。
+macro_rules! latest_first {
+    () => {
+        " order by last_used_at desc nulls last, id"
+    };
+}
+pub(super) use latest_first;
+
 /// `tenants` 表的读回行(列见 `pg_tenant_repo` 的 `tenant_columns`;成员关系读回里 flatten 进 [`MembershipRow`])。
 /// `status` 取 String,转 [`Tenant`] 时解析成枚举。
 #[derive(sqlx::FromRow)]
@@ -217,6 +237,24 @@ impl TryFrom<MembershipRow> for Membership {
             roles: row.roles,
             last_used_at: row.last_used_at,
             added_at: row.added_at,
+        })
+    }
+}
+
+/// 账号的平台角色名 + 一条成员关系。成员关系是左连出来的:没有时那些列全空 → `None`。
+pub(super) struct AccessRow {
+    pub(super) platform_roles: Vec<String>,
+    pub(super) membership: Option<MembershipRow>,
+}
+
+impl FromRow<'_, PgRow> for AccessRow {
+    fn from_row(row: &PgRow) -> sqlx::Result<Self> {
+        let member_status: Option<&str> = row.try_get("member_status")?;
+        Ok(Self {
+            platform_roles: row.try_get("platform_roles")?,
+            membership: member_status
+                .map(|_| MembershipRow::from_row(row))
+                .transpose()?,
         })
     }
 }
