@@ -129,7 +129,7 @@ pub(super) fn tenant_role_names(store: &RoleStore, role_ids: &[Uuid]) -> Vec<Str
     names
 }
 
-/// 某用户经 `user_roles` 授予的存活**平台**角色名(授予顺序)。
+/// 某用户经 `user_roles` 授予的存活**平台**角色名(按名排序)。
 pub(super) fn platform_role_names(
     roles: &[RoleRecord],
     grants: &[RoleGrant],
@@ -145,6 +145,7 @@ pub(super) fn platform_role_names(
             names.push(role.name.clone());
         }
     }
+    names.sort();
     names
 }
 

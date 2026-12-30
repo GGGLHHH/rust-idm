@@ -6,6 +6,8 @@
 //! 内存入口:默认 `cargo test` 就跑(零 DB)。
 //! PG 入口:`just test-pg`(需 DATABASE_URL 连 idm role + 跑着的 pg)。
 
+use std::collections::HashMap;
+
 use idm::{
     AccountSecurity, DEFAULT_TENANT_ID, IdmError, ListPage, ListResult, MemberKey, MemberRepo,
     MemberStatus, Membership, NewPhoneUser, NewRole, NewTenant, NewUser, OutboxRecord, OutboxRepo,
@@ -4178,6 +4180,89 @@ mod idm_tenant_contract {
         );
     }
 
+    /// `roles_for_users` = 对每个**存活的**人各问一次 `roles_for_user`,只是一次问完:只算平台作用域、按名排序(和授予的先后
+    /// 无关);没有平台角色的、已注销的人不在结果里;空输入、不存在的、重复的 id 都行。
+    pub(crate) async fn roles_for_users_matches_roles_for_user(repos: Repos) {
+        let mut role_ids: HashMap<&str, Uuid> = HashMap::new();
+        let catalog = [
+            ("operator", RoleScope::Platform),
+            ("auditor", RoleScope::Platform),
+            ("Zeta", RoleScope::Platform),
+            ("t_admin", RoleScope::Tenant),
+        ];
+        for (name, scope) in catalog {
+            let role = NewRole {
+                name,
+                display_name: name,
+                scope,
+            };
+            role_ids.insert(name, repos.roles.upsert(role, None).await.unwrap());
+        }
+        let holders: [(&str, &[&str], &[&str]); 5] = [
+            ("nobody", &[], &[]),
+            ("one", &["operator"], &["operator"]),
+            (
+                "all",
+                &["operator", "t_admin", "auditor", "Zeta"],
+                &["Zeta", "auditor", "operator"],
+            ),
+            ("tenant_only", &["t_admin"], &[]),
+            ("deleted", &["auditor"], &[]),
+        ];
+        let mut expected: HashMap<Uuid, Vec<String>> = HashMap::new();
+        let mut user_ids: Vec<Uuid> = Vec::new();
+        for (username, granted, platform_roles) in holders {
+            let new_user = NewUser {
+                username,
+                password_hash: "h",
+                ..NewUser::default()
+            };
+            let user_id = repos.users.create(new_user, None).await.unwrap().id;
+            for name in granted {
+                let grant = RoleGrant {
+                    user_id,
+                    role_id: role_ids[name],
+                };
+                repos.roles.grant(grant, None).await.unwrap();
+            }
+            user_ids.push(user_id);
+            if !platform_roles.is_empty() {
+                let names = platform_roles.iter().map(|name| (*name).to_owned());
+                expected.insert(user_id, names.collect());
+            }
+        }
+        repos
+            .users
+            .soft_delete(*user_ids.last().unwrap(), None)
+            .await
+            .unwrap();
+
+        let unknown = Uuid::now_v7();
+        let ask = async |ids: &[Uuid]| repos.roles.roles_for_users(ids).await.unwrap();
+        assert_eq!(ask(&[]).await, HashMap::new());
+        assert_eq!(ask(&[unknown]).await, HashMap::new());
+        let mut asked = user_ids.clone();
+        asked.extend([unknown, user_ids[1], user_ids[2]]);
+        assert_eq!(ask(&asked).await, expected);
+        let deleted = *user_ids.last().unwrap();
+        for user_id in asked {
+            let single = repos.roles.roles_for_user(user_id).await.unwrap();
+            let batched = ask(&[user_id]).await.remove(&user_id);
+            if user_id == deleted {
+                assert_eq!(batched, None, "已注销的不在结果里");
+                assert_eq!(single, ["auditor"], "授予还在,只是人不算了");
+            } else {
+                assert_eq!(batched.unwrap_or_default(), single);
+            }
+        }
+
+        // 撤掉之后就不在里面了;没问到的人不会冒出来
+        repos.roles.set_roles(user_ids[2], &[], None).await.unwrap();
+        expected.remove(&user_ids[2]);
+        assert_eq!(ask(&user_ids).await, expected);
+        assert_eq!(ask(&user_ids[2..4]).await, HashMap::new());
+    }
+
     /// 按 id 从头翻到尾,返回每一页的 id。
     async fn walk_users_by_id(
         users: &dyn UserRepo,
@@ -4440,6 +4525,7 @@ mod idm_tenant_contract {
         membership_times_are_read_back,
         lists_of_any_length_match_as_sets,
         user_list_sorts_by_id,
+        roles_for_users_matches_roles_for_user,
     );
 }
 

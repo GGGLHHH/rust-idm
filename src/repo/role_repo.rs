@@ -1,5 +1,6 @@
 //! 角色仓储端口 [`RoleRepo`] 及其数据类型。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -85,9 +86,18 @@ pub trait RoleRepo: Send + Sync {
     /// 幂等授予用户平台角色(`user_roles` 复合主键冲突即跳过)。
     async fn grant(&self, grant: RoleGrant, by: Option<&str>) -> Result<(), IdmError>;
 
-    /// 查用户的**平台角色**名(经 `user_roles` 授予、存活、`scope = platform`),供 JWT `roles` claim。
+    /// 查用户的**平台角色**名(经 `user_roles` 授予、存活、`scope = platform`),按名排序,供 JWT `roles` claim。
     /// 租户角色不在这里(见 [`MemberRepo`](crate::MemberRepo) / `Membership.roles`)。
     async fn roles_for_user(&self, user_id: Uuid) -> Result<Vec<String>, IdmError>;
+
+    /// 一次查**一批人**的平台角色名(如列表里本页的账号),每人的口径同 [`Self::roles_for_user`]:原样返回库里的
+    /// 角色名,不认识的名字也在。没有平台角色的人、**已注销的账号**都不在结果里。
+    ///
+    /// 没有默认实现:逐个调 [`Self::roles_for_user`] 看不出账号是否已注销。
+    async fn roles_for_users(
+        &self,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<String>>, IdmError>;
 
     /// 角色目录:所有存活角色(按 name 排序)。admin 分配角色的候选集。
     async fn list(&self) -> Result<Vec<Role>, IdmError>;
@@ -117,6 +127,13 @@ impl<T: RoleRepo + ?Sized> RoleRepo for Arc<T> {
         (**self).roles_for_user(user_id).await
     }
 
+    async fn roles_for_users(
+        &self,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<String>>, IdmError> {
+        (**self).roles_for_users(user_ids).await
+    }
+
     async fn list(&self) -> Result<Vec<Role>, IdmError> {
         (**self).list().await
     }
@@ -144,6 +161,13 @@ impl<T: RoleRepo + ?Sized> RoleRepo for Box<T> {
 
     async fn roles_for_user(&self, user_id: Uuid) -> Result<Vec<String>, IdmError> {
         (**self).roles_for_user(user_id).await
+    }
+
+    async fn roles_for_users(
+        &self,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<String>>, IdmError> {
+        (**self).roles_for_users(user_ids).await
     }
 
     async fn list(&self) -> Result<Vec<Role>, IdmError> {
