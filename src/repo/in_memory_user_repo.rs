@@ -106,6 +106,7 @@ fn compare_rows(
         UserSortBy::Email => {
             compare_nulls_last(left.email.as_deref(), right.email.as_deref(), direction)
         }
+        UserSortBy::Id => Ordering::Equal, // 只剩下面兜底的 id
     };
     primary.then_with(|| apply_direction(left.id.cmp(&right.id), direction))
 }
@@ -155,7 +156,7 @@ fn insert_user_row<T>(
 /// 不能接着读(指南「Handling poison」)。
 #[derive(Default)]
 pub struct InMemoryUserRepo {
-    /// 成员仓储也读它,镜像 PG `tenant_members.user_id → users` 的 FK(查用户是否存在)。
+    /// 成员仓储、角色仓储也读它:前者镜像 PG `tenant_members.user_id → users` 的 FK(查用户是否存在),后者看持有者注销没有。
     pub(super) store: Arc<Mutex<HashMap<Uuid, UserRow>>>,
     pub(super) roles: Arc<RoleStore>,
     pub(super) outbox: Arc<OutboxStore>,
@@ -554,8 +555,7 @@ impl UserRepo for InMemoryUserRepo {
             }
             // 存活**平台**角色名(按名排序,parity with PG 子查询 ORDER BY r.name)。user_roles 里的租户
             // 作用域行(迁移 0004 复制残留)不算,镜像 PG 的 scope = 'platform' 过滤。
-            let mut role_names = in_memory_support::platform_role_names(&roles, &grants, row.id);
-            role_names.sort();
+            let role_names = in_memory_support::platform_role_names(&roles, &grants, row.id);
             let any_matches = filter.roles_any.is_empty()
                 || filter
                     .roles_any

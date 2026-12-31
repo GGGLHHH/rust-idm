@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use time::Duration;
+use time::{Duration, OffsetDateTime};
 use tokio::task;
 use uuid::Uuid;
 
@@ -29,8 +29,8 @@ use crate::login_candidates::{LoginCandidates, LoginEntry};
 use crate::password_hasher::{Argon2Hasher, PasswordHasher};
 use crate::refresh_token::{self, RefreshToken};
 use crate::repo::{
-    AccountSecurity, MemberRepo, NewPhoneUser, NewUser, PasswordOrigin, RoleRepo, Session,
-    SessionRepo, User, UserRepo,
+    AccountAccess, AccountRepos, AccountSecurity, IssuedSession, MemberRepo, NewPhoneUser,
+    NewSession, NewUser, PasswordOrigin, RoleRepo, Session, SessionRepo, User, UserRepo,
 };
 use crate::tenant::{DEFAULT_TENANT_ID, MemberKey, Membership, RoleScope};
 use crate::token::{TokenClaims, TokenSigner, TokenVerifier};
@@ -128,8 +128,7 @@ where
             }
             None => self.users.create(new_user, by).await?,
         };
-        let tenant = self.enter_default_tenant(user.id).await?;
-        self.issue_session(&user, tenant.as_ref(), by).await
+        self.enter_latest_tenant(&user, by).await
     }
 
     /// 登录:查用户(identifier = username 或 email)→ 验密 → 进 `last_used_at` 最近的有效租户
@@ -140,8 +139,7 @@ where
     /// 查无此人 / 密码错 → `InvalidCredentials`(原因**仅供审计**,HTTP 401 收口由消费方统一,防枚举)。
     pub async fn login(&self, input: LoginInput) -> Result<AuthOutcome, IdmError> {
         let user = self.check_credentials(input).await?;
-        let tenant = self.enter_default_tenant(user.id).await?;
-        self.issue_session(&user, tenant.as_ref(), None).await
+        self.enter_latest_tenant(&user, None).await
     }
 
     /// 用**已验证的**手机号登录(不验密码):查存活账号 → 进 `last_used_at` 最近的有效租户(没有 → 平台上下文)
@@ -161,8 +159,7 @@ where
             .find_by_phone(phone)
             .await?
             .ok_or(IdmError::NotFound)?;
-        let tenant = self.enter_default_tenant(user.id).await?;
-        self.issue_session(&user, tenant.as_ref(), None).await
+        self.enter_latest_tenant(&user, None).await
     }
 
     /// 用**已验证的**手机号注册(没有密码):生成用户名(`u` + 10 位随机小写字母数字,撞名换一个再试)→
@@ -188,8 +185,7 @@ where
             None => Vec::new(),
         };
         let user = self.create_phone_user(phone, &role_ids, by).await?;
-        let tenant = self.enter_default_tenant(user.id).await?;
-        self.issue_session(&user, tenant.as_ref(), by).await
+        self.enter_latest_tenant(&user, by).await
     }
 
     /// 用**已验证的**邮箱登录(不用密码):查绑定了它的存活账号 → 像 [`Self::login`] 一样进入租户并发会话。
@@ -201,8 +197,7 @@ where
     /// 邮箱格式不对 → `InvalidInput`;没有账号绑定它(填了但没验证的不算)→ `NotFound`;仓储失败 → `Internal`。
     pub async fn login_with_verified_email(&self, email: &str) -> Result<AuthOutcome, IdmError> {
         let user = self.verified_email_user(email).await?;
-        let tenant = self.enter_default_tenant(user.id).await?;
-        self.issue_session(&user, tenant.as_ref(), None).await
+        self.enter_latest_tenant(&user, None).await
     }
 
     /// 给账号绑定**已验证的**邮箱(没有就设上,有就换掉),之后能用它登录、重设密码。`by` = 审计主体。
@@ -294,8 +289,7 @@ where
                 .await?;
         }
         self.sessions.revoke_all(user.id, None).await?;
-        let tenant = self.enter_default_tenant(user.id).await?;
-        self.issue_session(&user, tenant.as_ref(), None).await
+        self.enter_latest_tenant(&user, None).await
     }
 
     /// 绑定了这个邮箱(已验证)的存活账号;没有 → `NotFound`。
@@ -374,36 +368,57 @@ where
     ///
     /// # Errors
     ///
-    /// 凭据错 → `InvalidCredentials`(不调用 `choose`);`choose` 返回 `None`、挑了不在候选里的租户,或刚好
-    /// 被并发移出 → `Forbidden`(不像 `login` 那样退回平台上下文:消费方挑租户是有授权含义的)。
+    /// 凭据错 → `InvalidCredentials`(不调用 `choose`);`choose` 返回 `None`、挑了不在候选里的租户,或挑完之后
+    /// 刚好不再是那里的有效成员(并发移出 / 停用、租户停用)→ `Forbidden`(不像 `login` 那样退回平台上下文:
+    /// 消费方挑租户是有授权含义的)。
     pub async fn login_with<F>(&self, input: LoginInput, choose: F) -> Result<AuthOutcome, IdmError>
     where
         F: FnOnce(&LoginCandidates<'_>) -> Option<LoginEntry>,
     {
         let user = self.check_credentials(input).await?;
-        let platform_roles = self.roles.roles_for_user(user.id).await?;
-        let memberships = self.members.memberships_for_user(user.id).await?;
+        let access = self.members.access_for_user(user.id, &self.roles).await?;
         let candidates = LoginCandidates {
             user_id: user.id,
-            platform_roles: &platform_roles,
-            memberships: &memberships,
+            platform_roles: &access.platform_roles,
+            memberships: &access.memberships,
         };
         let entry = choose(&candidates).ok_or(IdmError::Forbidden)?;
-        let tenant: Option<&Membership> = match entry {
-            LoginEntry::Platform => None,
+
+        let AccountAccess {
+            platform_roles,
+            memberships,
+        } = access;
+        let now = self.clock.now();
+        let refresh = RefreshToken::generate();
+        let new_session = NewSession::new(&refresh.hash, now + self.refresh_ttl, None);
+        let (session, membership) = match entry {
+            LoginEntry::Platform => {
+                let NewSession {
+                    token_hash,
+                    expires_at,
+                    by,
+                } = new_session;
+                let session = self
+                    .sessions
+                    .create(user.id, None, token_hash, expires_at, by)
+                    .await?;
+                (session, None)
+            }
             LoginEntry::Tenant(tenant_id) => {
                 let membership = memberships
-                    .iter()
+                    .into_iter()
                     .find(|membership| membership.tenant.id == tenant_id)
                     .ok_or(IdmError::Forbidden)?;
-                match self.members.touch_last_used(membership.key()).await {
-                    Err(IdmError::NotFound) => return Err(IdmError::Forbidden),
-                    other => other?,
-                }
-                Some(membership)
+                let session = self
+                    .sessions
+                    .enter_tenant(membership.key(), new_session, self.account_repos())
+                    .await?
+                    .ok_or(IdmError::Forbidden)?;
+                (session, Some(membership))
             }
         };
-        self.issue_session(&user, tenant, None).await
+        let issued = IssuedSession::new(session, platform_roles, membership);
+        self.outcome(&user, issued, refresh, now)
     }
 
     /// 验 access token → 已认证身份(平台角色 + 当前租户 + 租户角色)。
@@ -422,9 +437,8 @@ where
     ///
     /// 已软删 / 不存在 → `NotFound`。
     pub async fn me(&self, user_id: Uuid) -> Result<UserView, IdmError> {
-        let user = self.users.find_by_id(user_id).await?;
-        let roles = self.roles.roles_for_user(user_id).await?;
-        Ok(UserView::new(&user, roles))
+        let found = self.users.find_with_roles(user_id, &self.roles).await?;
+        Ok(UserView::new(&found.user, found.roles))
     }
 
     /// 刷新:验 refresh hash → 轮换(撤旧会话、发新会话)。同一 refresh token 并发使用:撤销是条件更新,
@@ -436,26 +450,18 @@ where
     /// refresh 无效 / 过期 / 已撤销(含被并发用掉)→ `Unauthorized`;成员被移出 / 停用、租户停用 / 删除 →
     /// `Unauthorized`(旧会话照样作废,绝不悄悄落到别的租户)。
     pub async fn refresh(&self, refresh_token: &str) -> Result<AuthOutcome, IdmError> {
-        let session = self.active_session(refresh_token).await?;
-        // 轮换:旧 refresh 一次性,撤销后发新会话(防 refresh 重放)。先撤:后面任何一步失败旧会话都已作废。
-        // 撤到 0 行 = 已被并发的另一次 refresh / 切换用掉 → Unauthorized,绝不再分出第二个会话。
-        self.consume_session(session.id).await?;
-        let user = self.users.find_by_id(session.user_id).await?;
-        let tenant: Option<Membership> = match session.tenant_id {
-            None => None,
-            Some(tenant_id) => {
-                let member = MemberKey {
-                    tenant_id,
-                    user_id: user.id,
-                };
-                Some(
-                    self.effective_membership(member)
-                        .await?
-                        .ok_or(IdmError::Unauthorized)?,
-                )
-            }
-        };
-        self.issue_session(&user, tenant.as_ref(), None).await
+        let now = self.clock.now();
+        let next = RefreshToken::generate();
+        let rotated = self
+            .sessions
+            .rotate(
+                &refresh_token::hash_token(refresh_token),
+                now,
+                NewSession::new(&next.hash, now + self.refresh_ttl, None),
+                self.account_repos(),
+            )
+            .await?;
+        self.outcome(&rotated.user, rotated.issued, next, now)
     }
 
     /// 切换当前租户:凭 refresh token 认会话 → 校验 `member.user_id` 在 `member.tenant_id` 是**有效成员**
@@ -473,23 +479,19 @@ where
         refresh_token: &str,
         member: MemberKey,
     ) -> Result<AuthOutcome, IdmError> {
-        let session = self.active_session(refresh_token).await?;
-        if session.user_id != member.user_id {
-            return Err(IdmError::Unauthorized);
-        }
-        let membership = self
-            .effective_membership(member)
-            .await?
-            .ok_or(IdmError::Forbidden)?;
-        let user = self.users.find_by_id(session.user_id).await?;
-        // 先记 last_used_at 再吊销:刚好被并发移出(NotFound)→ Forbidden,原会话不动。
-        match self.members.touch_last_used(member).await {
-            Err(IdmError::NotFound) => return Err(IdmError::Forbidden),
-            other => other?,
-        }
-        // 撤销是轮换闸(同 refresh):撤到 0 行 = 这个 refresh 已被并发用掉 → Unauthorized,不签新会话。
-        self.consume_session(session.id).await?;
-        self.issue_session(&user, Some(&membership), None).await
+        let now = self.clock.now();
+        let next = RefreshToken::generate();
+        let rotated = self
+            .sessions
+            .switch_tenant(
+                &refresh_token::hash_token(refresh_token),
+                now,
+                member,
+                NewSession::new(&next.hash, now + self.refresh_ttl, None),
+                self.account_repos(),
+            )
+            .await?;
+        self.outcome(&rotated.user, rotated.issued, next, now)
     }
 
     /// 当前账号的有效成员关系(租户 active + 成员 active),`last_used_at` 最近的在前。
@@ -666,46 +668,9 @@ where
         }
     }
 
-    /// 一次性用掉 refresh 会话(轮换闸):真撤掉了 → `Ok`;已被别人撤掉(并发重放)→ `Unauthorized`。
-    async fn consume_session(&self, session_id: Uuid) -> Result<(), IdmError> {
-        if self.sessions.revoke(session_id).await? {
-            Ok(())
-        } else {
-            Err(IdmError::Unauthorized)
-        }
-    }
-
-    /// 按 refresh token 找活跃会话;无效 / 过期 / 已撤销 → `Unauthorized`。
-    async fn active_session(&self, refresh_token: &str) -> Result<Session, IdmError> {
-        let token_hash = refresh_token::hash_token(refresh_token);
-        self.sessions
-            .find_active(&token_hash, self.clock.now())
-            .await?
-            .ok_or(IdmError::Unauthorized)
-    }
-
-    /// 在该租户的**有效**成员关系(成员 active + 租户 active 且未删);否则 `None`。
-    async fn effective_membership(
-        &self,
-        member: MemberKey,
-    ) -> Result<Option<Membership>, IdmError> {
-        let membership = self.members.get(member).await?;
-        Ok(membership.filter(Membership::is_effective))
-    }
-
-    /// 登录 / 注册时进入的租户:有效成员关系里 `last_used_at` 最近的那个(并记一次 last_used_at);
-    /// 没有 → `None`(平台上下文)。
-    async fn enter_default_tenant(&self, user_id: Uuid) -> Result<Option<Membership>, IdmError> {
-        let memberships = self.members.memberships_for_user(user_id).await?;
-        let Some(latest) = memberships.into_iter().next() else {
-            return Ok(None);
-        };
-        match self.members.touch_last_used(latest.key()).await {
-            Ok(()) => Ok(Some(latest)),
-            // 刚好被并发移出 / 租户刚被删:按平台上下文进,不让登录失败
-            Err(IdmError::NotFound) => Ok(None),
-            Err(e) => Err(e),
-        }
+    /// 会话仓储登录 / 换发会话时要一起读写的另外三个仓储。
+    fn account_repos(&self) -> AccountRepos<'_> {
+        AccountRepos::new(&self.users, &self.roles, &self.members)
     }
 
     /// `signup_roles` 的角色名 → id,**只在租户角色里找**(`scope = tenant`;注册是加入租户,平台角色
@@ -732,47 +697,59 @@ where
         Ok(role_ids)
     }
 
-    /// 发会话:查平台角色 → 生成 refresh + 建会话(带租户)→ 经 signer 签 access token(claim 形状由
-    /// signer 决定),组 `AuthOutcome`。`tenant` = 当前租户的成员关系(`None` = 平台上下文)。
-    async fn issue_session(
+    /// 登录 / 注册的最后一步:进 `last_used_at` 最近的有效租户(并记一次;没有 → 平台上下文),建会话、签 token。
+    async fn enter_latest_tenant(
         &self,
         user: &User,
-        tenant: Option<&Membership>,
         by: Option<&str>,
     ) -> Result<AuthOutcome, IdmError> {
         let now = self.clock.now();
-        let roles = self.roles.roles_for_user(user.id).await?;
-        let tenant_id: Option<Uuid> = tenant.map(|membership| membership.tenant.id);
-        let tenant_roles: Vec<String> = tenant
-            .map(|membership| membership.roles.clone())
-            .unwrap_or_default();
         let refresh = RefreshToken::generate();
-        let session = self
+        let issued = self
             .sessions
-            .create(
+            .enter_latest_tenant(
                 user.id,
-                tenant_id,
-                &refresh.hash,
-                now + self.refresh_ttl,
-                by,
+                NewSession::new(&refresh.hash, now + self.refresh_ttl, by),
+                self.account_repos(),
             )
             .await?;
+        self.outcome(user, issued, refresh, now)
+    }
+
+    /// 会话建好之后:经 signer 签 access token(claim 形状由 signer 决定),组 `AuthOutcome`。`refresh` = 这个会话的
+    /// refresh token,`now` = 签发时刻。
+    fn outcome(
+        &self,
+        user: &User,
+        issued: IssuedSession,
+        refresh: RefreshToken,
+        now: OffsetDateTime,
+    ) -> Result<AuthOutcome, IdmError> {
+        let IssuedSession {
+            session,
+            platform_roles,
+            membership,
+        } = issued;
         let mut claims = TokenClaims::new(&session, user.username.clone(), now, self.access_ttl);
         claims.email.clone_from(&user.email);
         claims.email_verified = user.email_verified;
-        claims.roles.clone_from(&roles);
-        claims.tenant_roles.clone_from(&tenant_roles);
-        claims.tenant_slug = tenant.map(|membership| membership.tenant.slug.clone());
-        claims.tenant_name = tenant.map(|membership| membership.tenant.name.clone());
+        claims.roles.clone_from(&platform_roles);
+        let mut tenant_roles: Vec<String> = Vec::new();
+        if let Some(membership) = membership {
+            claims.tenant_slug = Some(membership.tenant.slug);
+            claims.tenant_name = Some(membership.tenant.name);
+            claims.tenant_roles.clone_from(&membership.roles);
+            tenant_roles = membership.roles;
+        }
         let access_token = self.signer.sign(&claims)?;
         Ok(AuthOutcome {
-            user: UserView::new(user, roles),
+            user: UserView::new(user, platform_roles),
             session_id: session.id,
             access_token,
             refresh_token: refresh.token,
             access_max_age: self.access_ttl,
             refresh_max_age: self.refresh_ttl,
-            tenant_id,
+            tenant_id: session.tenant_id,
             tenant_roles,
         })
     }

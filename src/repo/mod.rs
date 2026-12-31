@@ -43,7 +43,7 @@ pub use in_memory_session_repo::InMemorySessionRepo;
 pub use in_memory_tenant_repo::InMemoryTenantRepo;
 pub use in_memory_user_repo::InMemoryUserRepo;
 pub use list_page::{ListPage, ListResult, SortDirection};
-pub use member_repo::MemberRepo;
+pub use member_repo::{AccountAccess, MemberRepo};
 pub use outbox_repo::{OutboxRecord, OutboxRepo};
 pub use pg_member_repo::PgMemberRepo;
 pub use pg_outbox_repo::PgOutboxRepo;
@@ -52,9 +52,11 @@ pub use pg_session_repo::PgSessionRepo;
 pub use pg_tenant_repo::PgTenantRepo;
 pub use pg_user_repo::PgUserRepo;
 pub use role_repo::{NewRole, Role, RoleGrant, RoleRepo};
-pub use session_repo::{Session, SessionRepo};
+pub use session_repo::{
+    AccountRepos, IssuedSession, NewSession, RotatedSession, Session, SessionRepo,
+};
 pub use tenant_repo::{NewTenant, TenantRepo};
 pub use user_repo::{
     AccountSecurity, NewPhoneUser, NewUser, PasswordOrigin, User, UserListFilter, UserListRow,
-    UserRepo, UserSortBy, UserWithHash,
+    UserRepo, UserSortBy, UserWithHash, UserWithRoles,
 };

@@ -2,6 +2,7 @@
 //! 约定(连接、事务、outbox)与共用的件见 [`pg_support`](super::pg_support)。
 
 use async_trait::async_trait;
+use sea_query::extension::postgres::PgExpr;
 use sea_query::{
     Alias, Condition, Expr, ExprTrait, NullOrdering, OnConflict, Order, PostgresQueryBuilder,
     Query, SelectStatement,
@@ -14,9 +15,10 @@ use uuid::Uuid;
 
 use super::list_page::{ListPage, ListResult, SortDirection};
 use super::pg_schema::{Roles, TenantMembers, UserPassword, UserRoles, Users};
+use super::role_repo::RoleRepo;
 use super::user_repo::{
     AccountSecurity, NewPhoneUser, NewUser, PasswordOrigin, User, UserListFilter, UserListRow,
-    UserRepo, UserSortBy, UserWithHash,
+    UserRepo, UserSortBy, UserWithHash, UserWithRoles,
 };
 use super::{event_payload, pg_support};
 use crate::idm_error::IdmError;
@@ -79,7 +81,7 @@ struct UserFields<'fields> {
     taken: &'static str,
 }
 
-/// admin 列表的读回行:用户列 + `roles`(平台角色名 `text[]`),转 [`UserListRow`]。
+/// 用户列 + `roles`(平台角色名 `text[]`)的读回行:admin 列表转 [`UserListRow`],`find_with_roles` 转 [`UserWithRoles`]。
 #[derive(sqlx::FromRow)]
 struct UserWithRolesRow {
     #[sqlx(flatten)]
@@ -90,6 +92,12 @@ struct UserWithRolesRow {
 impl From<UserWithRolesRow> for UserListRow {
     fn from(row: UserWithRolesRow) -> Self {
         UserListRow::new(User::from(row.user), row.roles)
+    }
+}
+
+impl From<UserWithRolesRow> for UserWithRoles {
+    fn from(row: UserWithRolesRow) -> Self {
+        UserWithRoles::new(User::from(row.user), row.roles)
     }
 }
 
@@ -110,15 +118,13 @@ fn user_has_role_subquery(names: &[String]) -> SelectStatement {
         // 只看平台角色:迁移 0004 把 user_roles **复制**进默认租户后,老账号的 user_roles 里还留着
         // 租户作用域的行(admin / user),它们不是平台角色,不能被平台账号列表的角色筛选命中。
         .and_where(Expr::col((Roles::Table, Roles::Scope)).eq("platform"))
-        .and_where(Expr::col((Roles::Table, Roles::Name)).is_in(names.iter().cloned()));
+        .and_where(Expr::col((Roles::Table, Roles::Name)).eq_any(names.iter().cloned()));
     subquery
 }
 
 /// 把 list 过滤条件(存活 + username 模糊 + created 区间 + roles_any/none)套到 select 上。
 /// 主查询与 COUNT 查询共用,保证 total 与 rows 同一过滤口径。
 fn apply_user_filters(query: &mut SelectStatement, filter: &UserListFilter) {
-    use sea_query::extension::postgres::PgExpr as _;
-
     query.and_where(Expr::col((Users::Table, Users::DeletedAt)).is_null());
     if let Some(username) = &filter.username {
         // 转义 LIKE 元字符(\ % _),让用户输入按字面子串匹配,与内存 `contains` 对齐。
@@ -524,10 +530,32 @@ impl UserRepo for PgUserRepo {
         Ok(User::from(row))
     }
 
+    #[tracing::instrument(name = "pg.users.find_with_roles", skip_all)]
+    async fn find_with_roles(
+        &self,
+        id: Uuid,
+        _roles: &dyn RoleRepo,
+    ) -> Result<UserWithRoles, IdmError> {
+        // user_roles / roles 和 users 同库:子查询一起读,不经角色仓储。
+        const SQL: &str = concat!(
+            "select users.id, users.username, users.email, users.email_verified, users.phone, \
+                    users.created_at, users.updated_at, ",
+            pg_support::platform_roles!("users.id"),
+            " as roles from users where users.id = $1 and users.deleted_at is null"
+        );
+        let row: UserWithRolesRow = sqlx::query_as(SQL)
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(pg_support::internal)?
+            .ok_or(IdmError::NotFound)?;
+        Ok(UserWithRoles::from(row))
+    }
+
     #[tracing::instrument(name = "pg.users.find_by_ids", skip_all)]
     async fn find_by_ids(&self, ids: &[Uuid]) -> Result<Vec<User>, IdmError> {
         if ids.is_empty() {
-            return Ok(Vec::new()); // 空集省一次查询,也避开空 IN ()
+            return Ok(Vec::new()); // 空集省一次查询
         }
         let (sql, values) = Query::select()
             .columns([
@@ -540,7 +568,7 @@ impl UserRepo for PgUserRepo {
                 Users::UpdatedAt,
             ])
             .from(Users::Table)
-            .and_where(Expr::col(Users::Id).is_in(ids.iter().copied()))
+            .and_where(Expr::col(Users::Id).eq_any(ids.iter().copied()))
             .and_where(Expr::col(Users::DeletedAt).is_null())
             .build_sqlx(PostgresQueryBuilder);
         let rows: Vec<UserRow> = sqlx::query_as_with(AssertSqlSafe(sql), values)
@@ -917,13 +945,15 @@ impl UserRepo for PgUserRepo {
             SortDirection::Ascending => Order::Asc,
             SortDirection::Descending => Order::Desc,
         };
-        // 排序主键表达式:字符串列(username/email)加 COLLATE "C" 强制字节序,与内存 str Ord parity
+        // 排在 id 之前的排序键:字符串列(username/email)加 COLLATE "C" 强制字节序,与内存 str Ord parity
         // (否则 PG 按列 collation 可能大小写混排漂移)。created_at / updated_at 是时间戳,无 collation。
+        // 按 id 排就只剩兜底的那个 id:ORDER BY 和 keyset 条件是同一个键,走索引顺序扫描,不用排序。
         let sort_expr = match sort_by {
-            UserSortBy::CreatedAt => Expr::col((Users::Table, Users::CreatedAt)),
-            UserSortBy::UpdatedAt => Expr::col((Users::Table, Users::UpdatedAt)),
-            UserSortBy::Username => Expr::cust(r#""users"."username" COLLATE "C""#),
-            UserSortBy::Email => Expr::cust(r#""users"."email" COLLATE "C""#),
+            UserSortBy::Id => None,
+            UserSortBy::CreatedAt => Some(Expr::col((Users::Table, Users::CreatedAt))),
+            UserSortBy::UpdatedAt => Some(Expr::col((Users::Table, Users::UpdatedAt))),
+            UserSortBy::Username => Some(Expr::cust(r#""users"."username" COLLATE "C""#)),
+            UserSortBy::Email => Some(Expr::cust(r#""users"."email" COLLATE "C""#)),
         };
 
         let mut query = Query::select();
@@ -935,14 +965,8 @@ impl UserRepo for PgUserRepo {
             .column((Users::Table, Users::Phone))
             .column((Users::Table, Users::CreatedAt))
             .column((Users::Table, Users::UpdatedAt))
-            // roles 列:相关子查询聚合成 text[](按名排序,parity with 内存)。只取平台角色
-            // (user_roles 里迁移残留的租户作用域行不显示,同 user_has_role_subquery)。
             .expr_as(
-                Expr::cust(
-                    "array(SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id \
-                     WHERE ur.user_id = users.id AND r.deleted_at IS NULL AND r.scope = 'platform' \
-                     ORDER BY r.name COLLATE \"C\")",
-                ),
+                Expr::cust(pg_support::platform_roles!("users.id")),
                 Alias::new("roles"),
             )
             .from(Users::Table);
@@ -960,9 +984,11 @@ impl UserRepo for PgUserRepo {
             query.and_where(keyset);
         }
 
-        query
-            .order_by_expr_with_nulls(sort_expr, order.clone(), NullOrdering::Last)
-            .order_by((Users::Table, Users::Id), order);
+        if let Some(sort_expr) = sort_expr {
+            query.order_by_expr_with_nulls(sort_expr, order.clone(), NullOrdering::Last);
+        }
+        // 不写 NULLS LAST:主键没有空值,而倒序写了它就和 users_alive_id_idx (id desc) 对不上。
+        query.order_by((Users::Table, Users::Id), order);
 
         match page {
             ListPage::Offset { offset, limit, .. } => {

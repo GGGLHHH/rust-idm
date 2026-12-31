@@ -2,13 +2,16 @@
 //!
 //! PG 实现一律 sea-query 构建 + sqlx 执行(idm role 连接,search_path=idm)。
 //! 每个写方法自己开事务(一个原子单元 = 一个 trait 方法),领域写和 outbox 事件同事务提交。
+//! 变长的条件一律整个绑成一个数组参数(`= ANY($1)`,即 `eq_any`),不用 `IN ($1, $2, …)`:后者的 SQL 文本随个数变,
+//! 每种个数在每条连接上都要重新预编译(多一次往返),还挤占连接的语句缓存。
 //! 查询结果先读成本模块 / 各 `pg_*_repo.rs` 里私有的行结构体(`*Row`,derive `sqlx::FromRow`),再转成领域类型 ——
 //! 领域类型本身不认识 sqlx(分层由 `tests/architecture.rs` 守)。
 
 use sea_query::{Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query};
 use sea_query_sqlx::SqlxBinder;
 use serde_json::Value;
-use sqlx::{AssertSqlSafe, PgExecutor, Postgres, Transaction};
+use sqlx::postgres::PgRow;
+use sqlx::{AssertSqlSafe, FromRow, PgExecutor, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -97,6 +100,8 @@ pub(super) async fn resolve_role_names(
     tx: &mut Transaction<'_, Postgres>,
     role_ids: &[Uuid],
 ) -> Result<Vec<String>, IdmError> {
+    use sea_query::extension::postgres::PgExpr as _;
+
     if role_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -104,7 +109,7 @@ pub(super) async fn resolve_role_names(
     let (sql, values) = Query::select()
         .column(Roles::Name)
         .from(Roles::Table)
-        .and_where(Expr::col(Roles::Id).is_in(role_ids.iter().copied()))
+        .and_where(Expr::col(Roles::Id).eq_any(role_ids.iter().copied()))
         .and_where(Expr::col(Roles::DeletedAt).is_null())
         .order_by_expr(Expr::cust(r#""roles"."name" COLLATE "C""#), Order::Asc)
         .build_sqlx(PostgresQueryBuilder);
@@ -114,24 +119,71 @@ pub(super) async fn resolve_role_names(
         .map_err(|e| IdmError::Internal(e.into()))
 }
 
-/// 成员关系读回的公共 SELECT(tenant_members m JOIN 存活 tenants t)。`roles` = 相关子查询聚合
+/// 某账号存活**平台**角色名的相关子查询(`text[]`,按字节序排序,parity 内存 sort)。`$user_id` = 外层查询里账号 id 的写法。
+/// 只取平台作用域:`user_roles` 里迁移 0004 留下的租户作用域行不算平台角色。
+macro_rules! platform_roles {
+    ($user_id:literal) => {
+        concat!(
+            "array(select r.name from user_roles ur join roles r on r.id = ur.role_id \
+             where ur.user_id = ",
+            $user_id,
+            " and r.deleted_at is null and r.scope = 'platform' \
+             order by r.name collate \"C\")"
+        )
+    };
+}
+// 重新导出成路径的理由同下面的 `membership_select!`。
+pub(super) use platform_roles;
+
+/// 成员关系的读回列([`MembershipRow`]),`m` = tenant_members、`t` = tenants。`roles` = 相关子查询聚合
 /// 该成员在该租户的**存活租户角色**(scope = 'tenant',按字节序排序,parity 内存 sort)。
-/// 宏而非 const:要在 `concat!` 里拼出各查询的 'static SQL(免 AssertSqlSafe)。调用方接 `and ...` 与 ORDER BY。
-macro_rules! membership_select {
+/// 宏而非 const:要在 `concat!` 里拼出各查询的 'static SQL(免 AssertSqlSafe)。
+macro_rules! membership_columns {
     () => {
-        r#"select t.id, t.slug, t.name, t.status, t.created_at, t.updated_at, t.deleted_at,
+        r#"t.id, t.slug, t.name, t.status, t.created_at, t.updated_at, t.deleted_at,
        m.user_id, m.status as member_status, m.last_used_at, m.added_at,
        array(select r.name from member_roles mr join roles r on r.id = mr.role_id
              where mr.tenant_id = m.tenant_id and mr.user_id = m.user_id
                and r.deleted_at is null and r.scope = 'tenant'
-             order by r.name collate "C") as roles
+             order by r.name collate "C") as roles"#
+    };
+}
+pub(super) use membership_columns;
+
+/// 成员关系读回的公共 SELECT(tenant_members m JOIN 存活 tenants t)。调用方接 `and ...` 与 ORDER BY。
+macro_rules! membership_select {
+    () => {
+        concat!(
+            "select ",
+            $crate::repo::pg_support::membership_columns!(),
+            "
 from tenant_members m
 join tenants t on t.id = m.tenant_id
-where t.deleted_at is null"#
+where t.deleted_at is null"
+        )
     };
 }
 // `macro_rules!` 按文本顺序可见、跨不了模块;重新导出成路径才能让 `pg_member_repo` 写 `pg_support::membership_select!()`。
 pub(super) use membership_select;
+
+/// 账号 `$1` 的**有效**成员关系:成员 active + 租户 active(未删由公共 SELECT 保证)。要排序接 [`latest_first!`]。
+macro_rules! effective_memberships {
+    () => {
+        concat!(
+            $crate::repo::pg_support::membership_select!(),
+            " and m.user_id = $1 and m.status = 'active' and t.status = 'active'"
+        )
+    };
+}
+pub(super) use effective_memberships;
+
+/// 最近用过的在前(从没用过的最后),再按租户 id —— 第一个就是登录默认进入的租户。用的是读回列的名字。
+macro_rules! latest_first {
+    () => {
+        " order by last_used_at desc nulls last, id"
+    };
+}
+pub(super) use latest_first;
 
 /// `tenants` 表的读回行(列见 `pg_tenant_repo` 的 `tenant_columns`;成员关系读回里 flatten 进 [`MembershipRow`])。
 /// `status` 取 String,转 [`Tenant`] 时解析成枚举。
@@ -162,7 +214,7 @@ impl TryFrom<TenantRow> for Tenant {
     }
 }
 
-/// 成员关系的读回行(`membership_select!` 的列)。`member_status` 取 String,转 [`Membership`] 时解析成枚举。
+/// 成员关系的读回行(`membership_columns!` 的列)。`member_status` 取 String,转 [`Membership`] 时解析成枚举。
 #[derive(sqlx::FromRow)]
 pub(super) struct MembershipRow {
     #[sqlx(flatten)]
@@ -185,6 +237,24 @@ impl TryFrom<MembershipRow> for Membership {
             roles: row.roles,
             last_used_at: row.last_used_at,
             added_at: row.added_at,
+        })
+    }
+}
+
+/// 账号的平台角色名 + 一条成员关系。成员关系是左连出来的:没有时那些列全空 → `None`。
+pub(super) struct AccessRow {
+    pub(super) platform_roles: Vec<String>,
+    pub(super) membership: Option<MembershipRow>,
+}
+
+impl FromRow<'_, PgRow> for AccessRow {
+    fn from_row(row: &PgRow) -> sqlx::Result<Self> {
+        let member_status: Option<&str> = row.try_get("member_status")?;
+        Ok(Self {
+            platform_roles: row.try_get("platform_roles")?,
+            membership: member_status
+                .map(|_| MembershipRow::from_row(row))
+                .transpose()?,
         })
     }
 }

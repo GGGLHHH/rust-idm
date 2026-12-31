@@ -2,7 +2,7 @@
 # 被 app 当 lib 依赖(app 在自己的 features/auth 建 HTTP 边界);也能独立做 repo 一致性测试。迁移表见 migrations/。
 [package]
 name = "idm"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 # MSRV:由依赖决定 —— sqlx 0.9 / sea-query-sqlx 0.9 声明的 rust-version 就是 1.94,再低 cargo 直接拒绝解析。
 # CI 的 msrv job 读这一行,用 `cargo +<它> check --lib --all-features --locked` 守(注释别写在这一行行尾)。
@@ -14,8 +14,9 @@ keywords = ["auth", "idm", "jwt", "authentication", "argon2"]
 categories = ["authentication"]
 
 [dependencies]
-# 库里只用 spawn_blocking(argon2 哈希挪出 worker 线程),只要 rt;测试用的 macros / time 见 [dev-dependencies]。
-tokio = { version = "1", features = ["rt"] }
+# rt:spawn_blocking(argon2 哈希挪出 worker 线程);sync:内存会话仓储跨 await 持有的读写锁。
+# 测试用的 macros / time 见 [dev-dependencies]。
+tokio = { version = "1", features = ["rt", "sync"] }
 
 # serde:JWT Claims 编解码 + outbox payload(serde_json::Value)用(无 HTTP / DTO 序列化)。
 serde = { version = "1", features = ["derive"] }
@@ -31,12 +32,13 @@ tracing = "0.1"
 # sqlx::migrate!、#[sqlx::test] 只有测试用(见 [dev-dependencies]);迁移由消费方自己跑。
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls", "postgres", "uuid", "derive", "time", "json"] }
 # 关掉默认 feature(derive / audit / itoa / backend-mysql / backend-postgres / backend-sqlite),只开库代码用到的:
-# derive = repo/pg_schema.rs 的 `#[derive(Iden)]`;backend-postgres = PG 仓储的 `PostgresQueryBuilder`。
-sea-query = { version = "1.0", default-features = false, features = ["derive", "backend-postgres"] }
-# with-json:outbox.payload 是 jsonb 列(serde_json::Value)。
+# derive = repo/pg_schema.rs 的 `#[derive(Iden)]`;backend-postgres = PG 仓储的 `PostgresQueryBuilder`;
+# postgres-array = 变长列表整个绑成一个数组参数(`= ANY($1)`)。
+sea-query = { version = "1.0", default-features = false, features = ["derive", "backend-postgres", "postgres-array"] }
+# with-json:outbox.payload 是 jsonb 列(serde_json::Value)。postgres-array 同上。
 # 运行时 / TLS 不在这里再开一遍:sea-query-sqlx 的 runtime-tokio / tls-rustls 只是原样转发给 sqlx,
 # 上面的 sqlx 已经直接开了(只留一处,以后换运行时 / TLS 后端不会漏改)。
-sea-query-sqlx = { version = "0.9", default-features = false, features = ["sqlx-postgres", "with-uuid", "with-time", "with-json"] }
+sea-query-sqlx = { version = "0.9", default-features = false, features = ["sqlx-postgres", "with-uuid", "with-time", "with-json", "postgres-array"] }
 async-trait = "0.1"
 
 uuid = { version = "1", features = ["v7", "serde"] }

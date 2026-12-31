@@ -1,6 +1,8 @@
 //! [`RoleRepo`] 的 Postgres 实现(roles + user_roles)—— sea-query 构建 + sqlx 执行。
 //! 约定(连接、事务、outbox)与共用的件见 [`pg_support`](super::pg_support)。
 
+use std::collections::HashMap;
+
 use async_trait::async_trait;
 use sea_query::{Expr, ExprTrait, OnConflict, Order, PostgresQueryBuilder, Query};
 use sea_query_sqlx::SqlxBinder;
@@ -137,6 +139,7 @@ impl RoleRepo for PgRoleRepo {
     async fn roles_for_user(&self, user_id: Uuid) -> Result<Vec<String>, IdmError> {
         // SELECT r.name FROM user_roles ur JOIN roles r ON r.id = ur.role_id
         //   WHERE ur.user_id = $ AND r.deleted_at IS NULL AND r.scope = 'platform'(只回平台角色)
+        //   ORDER BY r.name COLLATE "C"(字节序,parity 内存 sort)
         let (sql, values) = Query::select()
             .column((Roles::Table, Roles::Name))
             .from(UserRoles::Table)
@@ -147,11 +150,35 @@ impl RoleRepo for PgRoleRepo {
             .and_where(Expr::col((UserRoles::Table, UserRoles::UserId)).eq(user_id))
             .and_where(Expr::col((Roles::Table, Roles::DeletedAt)).is_null())
             .and_where(Expr::col((Roles::Table, Roles::Scope)).eq(RoleScope::Platform.as_str()))
+            .order_by_expr(Expr::cust(r#""roles"."name" COLLATE "C""#), Order::Asc)
             .build_sqlx(PostgresQueryBuilder);
         sqlx::query_scalar_with(AssertSqlSafe(sql), values)
             .fetch_all(&self.pool)
             .await
             .map_err(|e| IdmError::Internal(e.into()))
+    }
+
+    #[tracing::instrument(name = "pg.roles.roles_for_users", skip_all)]
+    async fn roles_for_users(
+        &self,
+        user_ids: &[Uuid],
+    ) -> Result<HashMap<Uuid, Vec<String>>, IdmError> {
+        if user_ids.is_empty() {
+            return Ok(HashMap::new()); // 空集省一次查询
+        }
+        // 走 user_roles 主键的前缀(user_id),只碰这一批人的授予行;再按主键看持有者注销没有。
+        let rows: Vec<(Uuid, Vec<String>)> = sqlx::query_as(
+            "select ur.user_id, array_agg(r.name order by r.name collate \"C\") \
+             from user_roles ur join roles r on r.id = ur.role_id \
+             join users u on u.id = ur.user_id and u.deleted_at is null \
+             where ur.user_id = any($1) and r.deleted_at is null and r.scope = 'platform' \
+             group by ur.user_id",
+        )
+        .bind(user_ids)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(pg_support::internal)?;
+        Ok(rows.into_iter().collect())
     }
 
     #[tracing::instrument(name = "pg.roles.list", skip_all)]
