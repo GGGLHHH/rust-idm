@@ -131,6 +131,26 @@ access token 的 claim(`TokenClaims` / `VerifiedToken` / `AuthUser` 同形):
 
 ## 版本变更
 
+### 0.13.1(拿旧密码登录刚好撞上改密码,不再留下会话;**对账号仓储从别处取密码 hash 的是破坏性的**)
+
+升级要做的:没有新迁移。只用自带内存 / PG 仓储、密码就存在 `user_password` 里的,不用改代码。用 PG 会话仓储、但**账号仓储从别处取
+密码 hash** 的必须改,否则密码登录会全部被拒,见表后面那一条。
+
+| 变更 | 说明 |
+|---|---|
+| `login` / `login_with` | **修复(以前的版本都有)**:登录先验密码(几十毫秒)、再建会话;正好在这个空当里改了密码,`revoke_all` 看不见还没建好的会话,拿旧密码登录的人就能一直续期。现在建会话时再核对一次密码:已经不是刚验过的那份、或者账号已注销 → `InvalidCredentials(BadPassword)`,会话不建、`last_used_at` 不记 |
+| `NewSession::verified_password` / `with_verified_password` | 新字段(结构体是 `#[non_exhaustive]`):刚验过的那份 hash;不带就不核对。`Debug` 不再输出 `token_hash`,也不输出它 |
+| `SessionRepo::enter_platform` | 新方法(有默认实现):登录进平台上下文的原子单元。`login_with` 挑平台上下文时改走它,不再直接调 `create`(span 名从 `pg.sessions.create` 变成 `pg.sessions.enter_platform`) |
+
+- PG 上仍是一条语句、往返次数不变:语句开头给 `user_password` 那一行加共享锁(`for share`)。改密码要等正在建会话的登录提交,反过来也一样。
+  滚动升级时,旧版实例全停了才算修好。
+- **自己实现 `SessionRepo`、或者给它套了装饰器而没转发 `enter_*` 的**:默认实现会核对,但核对和建会话是两步,仍有很小的空当。
+  要堵死就自己覆盖这三个方法。
+- **PG 会话仓储拿同库 `user_password` 里的 hash 比**,不经过传给 builder 的账号仓储。账号仓储从别处取密码 hash 的,密码登录会全部被拒:
+  要给会话仓储也套一层、不转发 `enter_*`。
+- 没堵的:验证码登录、重设密码之后的自动登录没有旧密码可核对,正好和改密码同时发生时,会话仍会留下。
+- 账号正好在注销的,PG 上仍可能建出一个会话:它续不了期,最多活到 access token 过期。
+
 ### 0.13.0(续期 / 切换租户 / 登录 / `me` 少走往返,撤销全部不再漏掉正在续期的会话;相对 0.12.x **破坏性**:`RoleRepo` 加了一个必须实现的方法)
 
 升级要做的:没有新迁移。只用自带内存 / PG 仓储、也**没给它们套装饰器**的,不用改代码。自己实现 `RoleRepo` 的要补

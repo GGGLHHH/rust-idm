@@ -10,7 +10,9 @@ use uuid::Uuid;
 
 use super::in_memory_support::TenantStore;
 use super::in_memory_user_repo::InMemoryUserRepo;
-use super::session_repo::{AccountRepos, NewSession, RotatedSession, Session, SessionRepo};
+use super::session_repo::{
+    AccountRepos, IssuedSession, NewSession, RotatedSession, Session, SessionRepo,
+};
 use super::{in_memory_support, session_repo};
 use crate::idm_error::IdmError;
 use crate::tenant::MemberKey;
@@ -35,8 +37,9 @@ struct SessionRow {
 #[derive(Default)]
 pub struct InMemorySessionRepo {
     store: Mutex<Vec<SessionRow>>,
-    /// 换发拿读锁、`revoke_all` 拿写锁(镜像 PG 的换发锁):撤销全部要等正在换发的做完,才撤得到它换出来的会话。
-    rotations: RwLock<()>,
+    /// 登录和换发拿读锁、`revoke_all` 拿写锁:撤销全部要等正在建的会话都建完,才撤得到它们。登录在锁里核对密码,所以改密码
+    /// (先换 hash、再撤全部)要么被它看见,要么撤得到它建的会话。
+    issuing: RwLock<()>,
     /// 租户存储(镜像 PG `sessions.tenant_id → tenants` 的外键:建会话时校验租户存在)。
     tenants: Arc<TenantStore>,
 }
@@ -123,6 +126,36 @@ impl SessionRepo for InMemorySessionRepo {
         Ok(true)
     }
 
+    async fn enter_latest_tenant(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<IssuedSession, IdmError> {
+        let _issuing = self.issuing.read().await;
+        session_repo::enter_latest_tenant_step_by_step(self, user_id, new_session, repos).await
+    }
+
+    async fn enter_tenant(
+        &self,
+        member: MemberKey,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<Option<Session>, IdmError> {
+        let _issuing = self.issuing.read().await;
+        session_repo::enter_tenant_step_by_step(self, member, new_session, repos).await
+    }
+
+    async fn enter_platform(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<Session, IdmError> {
+        let _issuing = self.issuing.read().await;
+        session_repo::enter_platform_step_by_step(self, user_id, new_session, repos).await
+    }
+
     async fn rotate(
         &self,
         token_hash: &str,
@@ -130,7 +163,7 @@ impl SessionRepo for InMemorySessionRepo {
         next: NewSession<'_>,
         repos: AccountRepos<'_>,
     ) -> Result<RotatedSession, IdmError> {
-        let _rotating = self.rotations.read().await;
+        let _issuing = self.issuing.read().await;
         session_repo::rotate_step_by_step(self, token_hash, now, next, repos).await
     }
 
@@ -142,12 +175,12 @@ impl SessionRepo for InMemorySessionRepo {
         next: NewSession<'_>,
         repos: AccountRepos<'_>,
     ) -> Result<RotatedSession, IdmError> {
-        let _rotating = self.rotations.read().await;
+        let _issuing = self.issuing.read().await;
         session_repo::switch_tenant_step_by_step(self, token_hash, now, member, next, repos).await
     }
 
     async fn revoke_all(&self, user_id: Uuid, except: Option<Uuid>) -> Result<(), IdmError> {
-        let _nobody_rotating = self.rotations.write().await;
+        let _nobody_issuing = self.issuing.write().await;
         self.revoke_where(|session| session.user_id == user_id && Some(session.id) != except);
         Ok(())
     }
@@ -162,5 +195,73 @@ impl SessionRepo for InMemorySessionRepo {
     async fn revoke_for_tenant(&self, tenant_id: Uuid) -> Result<(), IdmError> {
         self.revoke_where(|session| session.tenant_id == Some(tenant_id));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::time::Duration as StdDuration;
+
+    use time::Duration;
+    use tokio::time::timeout;
+
+    use super::*;
+    use crate::repo::{InMemoryMemberRepo, InMemoryRoleRepo, NewUser, UserRepo};
+    use crate::tenant::DEFAULT_TENANT_ID;
+
+    /// `task` 等在锁上,没有往下走。
+    async fn assert_waits<T>(name: &str, task: impl Future<Output = T>) {
+        let finished = timeout(StdDuration::from_millis(20), task).await.is_ok();
+        assert!(!finished, "{name} 没有等锁");
+    }
+
+    /// 建会话的每条路都和 `revoke_all` 互斥:少一条,撤销全部就会漏掉从那条路正在建的会话。
+    #[tokio::test]
+    async fn every_way_to_issue_a_session_waits_for_revoke_all() {
+        let users = InMemoryUserRepo::new();
+        let sessions = InMemorySessionRepo::new_shared_with(&users);
+        let roles = InMemoryRoleRepo::new_shared_with(&users);
+        let members = InMemoryMemberRepo::new_shared_with(&users);
+        let new_user = NewUser {
+            username: "alice",
+            password_hash: "hash",
+            ..NewUser::default()
+        };
+        let user_id = users.create(new_user, None).await.unwrap().id;
+        let member = MemberKey {
+            tenant_id: DEFAULT_TENANT_ID,
+            user_id,
+        };
+        let repos = AccountRepos::new(&users, &roles, &members);
+        let now = OffsetDateTime::now_utc();
+        let new_session = NewSession::new("new", now + Duration::hours(1), None);
+
+        let revoking = sessions.issuing.write().await;
+        assert_waits(
+            "enter_latest_tenant",
+            sessions.enter_latest_tenant(user_id, new_session, repos),
+        )
+        .await;
+        assert_waits(
+            "enter_tenant",
+            sessions.enter_tenant(member, new_session, repos),
+        )
+        .await;
+        assert_waits(
+            "enter_platform",
+            sessions.enter_platform(user_id, new_session, repos),
+        )
+        .await;
+        assert_waits("rotate", sessions.rotate("old", now, new_session, repos)).await;
+        assert_waits(
+            "switch_tenant",
+            sessions.switch_tenant("old", now, member, new_session, repos),
+        )
+        .await;
+        drop(revoking);
+
+        let _issuing = sessions.issuing.read().await;
+        assert_waits("revoke_all", sessions.revoke_all(user_id, None)).await;
     }
 }

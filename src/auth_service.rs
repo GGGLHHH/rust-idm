@@ -31,6 +31,7 @@ use crate::refresh_token::{self, RefreshToken};
 use crate::repo::{
     AccountAccess, AccountRepos, AccountSecurity, IssuedSession, MemberRepo, NewPhoneUser,
     NewSession, NewUser, PasswordOrigin, RoleRepo, Session, SessionRepo, User, UserRepo,
+    UserWithHash,
 };
 use crate::tenant::{DEFAULT_TENANT_ID, MemberKey, Membership, RoleScope};
 use crate::token::{TokenClaims, TokenSigner, TokenVerifier};
@@ -128,7 +129,7 @@ where
             }
             None => self.users.create(new_user, by).await?,
         };
-        self.enter_latest_tenant(&user, by).await
+        self.enter_latest_tenant(&user, None, by).await
     }
 
     /// 登录:查用户(identifier = username 或 email)→ 验密 → 进 `last_used_at` 最近的有效租户
@@ -136,10 +137,14 @@ where
     ///
     /// # Errors
     ///
-    /// 查无此人 / 密码错 → `InvalidCredentials`(原因**仅供审计**,HTTP 401 收口由消费方统一,防枚举)。
+    /// 查无此人 / 密码错 / 验完之后密码刚好被改掉 → `InvalidCredentials`(原因**仅供审计**,HTTP 401 收口由消费方统一,防枚举)。
     pub async fn login(&self, input: LoginInput) -> Result<AuthOutcome, IdmError> {
-        let user = self.check_credentials(input).await?;
-        self.enter_latest_tenant(&user, None).await
+        let UserWithHash {
+            user,
+            password_hash,
+        } = self.check_credentials(input).await?;
+        self.enter_latest_tenant(&user, Some(&password_hash), None)
+            .await
     }
 
     /// 用**已验证的**手机号登录(不验密码):查存活账号 → 进 `last_used_at` 最近的有效租户(没有 → 平台上下文)
@@ -159,7 +164,7 @@ where
             .find_by_phone(phone)
             .await?
             .ok_or(IdmError::NotFound)?;
-        self.enter_latest_tenant(&user, None).await
+        self.enter_latest_tenant(&user, None, None).await
     }
 
     /// 用**已验证的**手机号注册(没有密码):生成用户名(`u` + 10 位随机小写字母数字,撞名换一个再试)→
@@ -185,7 +190,7 @@ where
             None => Vec::new(),
         };
         let user = self.create_phone_user(phone, &role_ids, by).await?;
-        self.enter_latest_tenant(&user, by).await
+        self.enter_latest_tenant(&user, None, by).await
     }
 
     /// 用**已验证的**邮箱登录(不用密码):查绑定了它的存活账号 → 像 [`Self::login`] 一样进入租户并发会话。
@@ -197,7 +202,7 @@ where
     /// 邮箱格式不对 → `InvalidInput`;没有账号绑定它(填了但没验证的不算)→ `NotFound`;仓储失败 → `Internal`。
     pub async fn login_with_verified_email(&self, email: &str) -> Result<AuthOutcome, IdmError> {
         let user = self.verified_email_user(email).await?;
-        self.enter_latest_tenant(&user, None).await
+        self.enter_latest_tenant(&user, None, None).await
     }
 
     /// 给账号绑定**已验证的**邮箱(没有就设上,有就换掉),之后能用它登录、重设密码。`by` = 审计主体。
@@ -289,7 +294,7 @@ where
                 .await?;
         }
         self.sessions.revoke_all(user.id, None).await?;
-        self.enter_latest_tenant(&user, None).await
+        self.enter_latest_tenant(&user, None, None).await
     }
 
     /// 绑定了这个邮箱(已验证)的存活账号;没有 → `NotFound`。
@@ -368,14 +373,17 @@ where
     ///
     /// # Errors
     ///
-    /// 凭据错 → `InvalidCredentials`(不调用 `choose`);`choose` 返回 `None`、挑了不在候选里的租户,或挑完之后
+    /// 凭据错 → `InvalidCredentials`(不调用 `choose`);挑完之后密码刚好被改掉也是;`choose` 返回 `None`、挑了不在候选里的租户,或挑完之后
     /// 刚好不再是那里的有效成员(并发移出 / 停用、租户停用)→ `Forbidden`(不像 `login` 那样退回平台上下文:
     /// 消费方挑租户是有授权含义的)。
     pub async fn login_with<F>(&self, input: LoginInput, choose: F) -> Result<AuthOutcome, IdmError>
     where
         F: FnOnce(&LoginCandidates<'_>) -> Option<LoginEntry>,
     {
-        let user = self.check_credentials(input).await?;
+        let UserWithHash {
+            user,
+            password_hash,
+        } = self.check_credentials(input).await?;
         let access = self.members.access_for_user(user.id, &self.roles).await?;
         let candidates = LoginCandidates {
             user_id: user.id,
@@ -390,17 +398,13 @@ where
         } = access;
         let now = self.clock.now();
         let refresh = RefreshToken::generate();
-        let new_session = NewSession::new(&refresh.hash, now + self.refresh_ttl, None);
+        let new_session = NewSession::new(&refresh.hash, now + self.refresh_ttl, None)
+            .with_verified_password(&password_hash);
         let (session, membership) = match entry {
             LoginEntry::Platform => {
-                let NewSession {
-                    token_hash,
-                    expires_at,
-                    by,
-                } = new_session;
                 let session = self
                     .sessions
-                    .create(user.id, None, token_hash, expires_at, by)
+                    .enter_platform(user.id, new_session, self.account_repos())
                     .await?;
                 (session, None)
             }
@@ -630,27 +634,33 @@ where
         )))
     }
 
-    /// 查用户(identifier = username 或 email;给了 `phone` 先认手机号)→ 验密。失败原因只供审计(见 [`CredentialFailure`])。
-    async fn check_credentials(&self, input: LoginInput) -> Result<User, IdmError> {
+    /// 查用户(identifier = username 或 email;给了 `phone` 先认手机号)→ 验密,返回账号和验过的那份 hash。失败原因只供
+    /// 审计(见 [`CredentialFailure`])。
+    async fn check_credentials(&self, input: LoginInput) -> Result<UserWithHash, IdmError> {
         // 手机号在前:有人把别人的号码起成用户名,也挡不住号码的主人登录。对不上再当用户名试。
         if let Some(phone) = &input.phone
             && let Some(user) = self.users.find_by_phone(phone).await?
             && let Some(hash) = self.users.password_hash(user.id).await?
-            && self.verify_password(input.password.clone(), hash).await?
+            && self
+                .verify_password(input.password.clone(), hash.clone())
+                .await?
         {
-            return Ok(user);
+            return Ok(UserWithHash {
+                user,
+                password_hash: hash,
+            });
         }
         let identifier = normalize_identifier(&input.identifier);
         let Some(found) = self.users.find_by_identifier(&identifier).await? else {
             return Err(IdmError::InvalidCredentials(CredentialFailure::UnknownUser));
         };
         if !self
-            .verify_password(input.password, found.password_hash)
+            .verify_password(input.password, found.password_hash.clone())
             .await?
         {
             return Err(IdmError::InvalidCredentials(CredentialFailure::BadPassword));
         }
-        Ok(found.user)
+        Ok(found)
     }
 
     /// 已登录账号的密码确认(改密 / 注销):账号已不在 → `Unauthorized`;密码错 →
@@ -698,20 +708,22 @@ where
     }
 
     /// 登录 / 注册的最后一步:进 `last_used_at` 最近的有效租户(并记一次;没有 → 平台上下文),建会话、签 token。
+    /// `verified_password` = 凭密码登录时刚验过的那份 hash,建会话时再核对一次。
     async fn enter_latest_tenant(
         &self,
         user: &User,
+        verified_password: Option<&str>,
         by: Option<&str>,
     ) -> Result<AuthOutcome, IdmError> {
         let now = self.clock.now();
         let refresh = RefreshToken::generate();
+        let new_session = NewSession {
+            verified_password,
+            ..NewSession::new(&refresh.hash, now + self.refresh_ttl, by)
+        };
         let issued = self
             .sessions
-            .enter_latest_tenant(
-                user.id,
-                NewSession::new(&refresh.hash, now + self.refresh_ttl, by),
-                self.account_repos(),
-            )
+            .enter_latest_tenant(user.id, new_session, self.account_repos())
             .await?;
         self.outcome(user, issued, refresh, now)
     }

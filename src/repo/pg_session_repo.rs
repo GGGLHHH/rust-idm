@@ -1,7 +1,7 @@
 //! [`SessionRepo`] 的 Postgres 实现(sessions)—— sea-query 构建 + sqlx 执行。
 //! 约定(连接、事务、outbox)与共用的件见 [`pg_support`](super::pg_support)。
 //!
-//! 登录和换发会话(`enter_latest_tenant` / `enter_tenant` / `rotate` / `switch_tenant`)各是**一条语句**:几步写在同一条
+//! 登录和换发会话(`enter_latest_tenant` / `enter_tenant` / `enter_platform` / `rotate` / `switch_tenant`)各是**一条语句**:几步写在同一条
 //! SQL 的 `with` 里,后一步从前一步的 `returning` 取行 —— 前一步没改到行,后一步就什么都不做。一次往返、一次提交,
 //! 行锁只从改到那一行持到提交。
 //!
@@ -12,6 +12,10 @@
 //! **`revoke_all` 要连正在换发的一起撤**,单靠行锁做不到:它等到换发提交,看旧会话已撤销就跳过,刚插入的新会话又不在自己的
 //! 快照里,漏掉的那个能一直续下去。所以换发先拿这个账号的共享锁(`rotation_lock_key!`,提交时放),`revoke_all` 先拿独占锁
 //! 再撤:在途的换发等它们提交,新来的排在后面、轮到时旧会话已经撤了。两边都先拿这把锁、再碰行,不会互相等死。
+//!
+//! **凭密码登录的靠密码那一行的共享锁**(`permitted!`),不拿换发锁。改密码先换 hash、再 `revoke_all`:登录先拿到行锁,换 hash 就
+//! 等登录提交,随后的 `revoke_all` 看得见这个会话;换 hash 在先,登录就等它提交,再按最新的 hash 重新判断,对不上、什么都不写。
+//! 必须是 `for share`:`for key share` 挡不住只改 hash 的更新。
 
 use async_trait::async_trait;
 use sea_query::{Expr, ExprTrait, PostgresQueryBuilder, Query};
@@ -28,15 +32,43 @@ use super::session_repo::{
     AccountRepos, IssuedSession, NewSession, RotatedSession, Session, SessionRepo,
 };
 use super::user_repo::User;
-use crate::idm_error::IdmError;
+use crate::idm_error::{CredentialFailure, IdmError};
 use crate::tenant::{MemberKey, Membership};
 
-/// 登录进默认租户:挑最近用过的有效成员关系 → 记它的 `last_used_at` → 建会话(没得挑 / 没记上 → 平台上下文)。总是 1 行。
-/// `$1` 账号,`$2` 现在(`last_used_at`),`$3` 新会话 id,`$4` token hash,`$5` 到期时刻,`$6` 审计主体。
+/// 登录语句的开头:`permitted` 有一行 = 放行。不凭密码的(`$password_hash` 是 null)总有;凭密码的,账号还在、密码还是那一份才有,
+/// 同时锁住密码那一行直到提交(为什么见模块说明)。账号那一行不锁、只看快照:正好在注销的可能漏过去,那样的会话续不了期。
+/// 后面的每一步都要从它往下接,没放行就一行都不写。
+macro_rules! permitted {
+    ($user_id:literal, $password_hash:literal) => {
+        concat!(
+            "with verified as (
+  select 1
+    from user_password p
+    join users u on u.id = p.user_id and u.deleted_at is null
+   where p.user_id = ",
+            $user_id,
+            " and p.password_hash = ",
+            $password_hash,
+            "
+     for share of p
+), permitted as (
+  select 1 where ",
+            $password_hash,
+            "::text is null or exists (select 1 from verified)
+)"
+        )
+    };
+}
+
+/// 登录进默认租户:核对密码 → 挑最近用过的有效成员关系 → 记它的 `last_used_at` → 建会话(没得挑 / 没记上 → 平台上下文)。
+/// 没放行 → 0 行,否则总是 1 行。
+/// `$1` 账号,`$2` 现在(`last_used_at`),`$3` 新会话 id,`$4` token hash,`$5` 到期时刻,`$6` 审计主体,`$7` 验过的密码 hash。
 const ENTER_LATEST_TENANT: &str = concat!(
-    "with latest as (
+    permitted!("$1", "$7"),
+    ", latest as (
   ",
     pg_support::effective_memberships!(),
+    " and exists (select 1 from permitted)",
     pg_support::latest_first!(),
     " limit 1
 ), entered as (
@@ -47,26 +79,46 @@ const ENTER_LATEST_TENANT: &str = concat!(
   returning tenant_members.tenant_id
 ), issued as (
   insert into sessions (id, user_id, tenant_id, token_hash, expires_at, created_by, updated_by)
-  values ($3, $1, (select tenant_id from entered), $4, $5, $6, $6)
+  select $3, $1, (select tenant_id from entered), $4, $5, $6, $6 from permitted
 )
 select ",
     pg_support::platform_roles!("$1"),
     " as platform_roles, latest.*
-  from (select 1) as always
+  from permitted
   left join latest on latest.id = (select tenant_id from entered)"
 );
 
-/// 进指定的租户:是有效成员才记 `last_used_at` → 建会话。不是 → 插入 0 行。
-/// `$1` 租户,`$2` 账号,`$3` 现在(`last_used_at`),`$4` 新会话 id,`$5` token hash,`$6` 到期时刻,`$7` 审计主体。
-const ENTER_TENANT: &str = "with entered as (
+/// 进指定的租户:核对密码 → 是有效成员才记 `last_used_at` → 建会话。总是 1 行:(放没放行, 建没建)。
+/// `$1` 租户,`$2` 账号,`$3` 现在(`last_used_at`),`$4` 新会话 id,`$5` token hash,`$6` 到期时刻,`$7` 审计主体,
+/// `$8` 验过的密码 hash。
+const ENTER_TENANT: &str = concat!(
+    permitted!("$2", "$8"),
+    ", entered as (
   update tenant_members m set last_used_at = $3
     from tenants t
    where m.tenant_id = $1 and m.user_id = $2 and m.status = 'active'
      and t.id = m.tenant_id and t.status = 'active' and t.deleted_at is null
+     and exists (select 1 from permitted)
   returning m.tenant_id, m.user_id
+), issued as (
+  insert into sessions (id, user_id, tenant_id, token_hash, expires_at, created_by, updated_by)
+  select $4, user_id, tenant_id, $5, $6, $7, $7 from entered
+  returning id
 )
+select exists (select 1 from permitted), exists (select 1 from issued)"
+);
+
+/// 进平台上下文:核对密码 → 建会话。没放行 → 插入 0 行。
+/// `$1` 账号,`$2` 新会话 id,`$3` token hash,`$4` 到期时刻,`$5` 审计主体,`$6` 验过的密码 hash。
+const ENTER_PLATFORM: &str = concat!(
+    permitted!("$1", "$6"),
+    "
 insert into sessions (id, user_id, tenant_id, token_hash, expires_at, created_by, updated_by)
-select $4, user_id, tenant_id, $5, $6, $7, $7 from entered";
+select $2, $1, null, $3, $4, $5, $5 from permitted"
+);
+
+/// 建会话时密码已经不是刚验过的那份:和密码错一样处理。
+const PASSWORD_CHANGED: IdmError = IdmError::InvalidCredentials(CredentialFailure::BadPassword);
 
 /// 一个账号的换发锁(advisory lock)的键,用法见模块说明。`$user_id`:uuid 类型的 SQL 表达式。
 macro_rules! rotation_lock_key {
@@ -352,16 +404,18 @@ impl SessionRepo for PgSessionRepo {
         _repos: AccountRepos<'_>,
     ) -> Result<IssuedSession, IdmError> {
         let id = Uuid::now_v7();
-        let row: AccessRow = sqlx::query_as(ENTER_LATEST_TENANT)
+        let row: Option<AccessRow> = sqlx::query_as(ENTER_LATEST_TENANT)
             .bind(user_id)
             .bind(OffsetDateTime::now_utc())
             .bind(id)
             .bind(new_session.token_hash)
             .bind(new_session.expires_at)
             .bind(new_session.by)
-            .fetch_one(&self.pool)
+            .bind(new_session.verified_password)
+            .fetch_optional(&self.pool)
             .await
             .map_err(pg_support::map_fk_not_found)?;
+        let row = row.ok_or(PASSWORD_CHANGED)?;
         let membership: Option<Membership> =
             row.membership.map(Membership::try_from).transpose()?;
         let session = Session {
@@ -381,7 +435,7 @@ impl SessionRepo for PgSessionRepo {
     ) -> Result<Option<Session>, IdmError> {
         let MemberKey { tenant_id, user_id } = member;
         let id = Uuid::now_v7();
-        let result = sqlx::query(ENTER_TENANT)
+        let (permitted, issued): (bool, bool) = sqlx::query_as(ENTER_TENANT)
             .bind(tenant_id)
             .bind(user_id)
             .bind(OffsetDateTime::now_utc())
@@ -389,15 +443,47 @@ impl SessionRepo for PgSessionRepo {
             .bind(new_session.token_hash)
             .bind(new_session.expires_at)
             .bind(new_session.by)
-            .execute(&self.pool)
+            .bind(new_session.verified_password)
+            .fetch_one(&self.pool)
             .await
             .map_err(pg_support::map_fk_not_found)?;
+        if !permitted {
+            return Err(PASSWORD_CHANGED);
+        }
         let session = Session {
             id,
             user_id,
             tenant_id: Some(tenant_id),
         };
-        Ok((result.rows_affected() == 1).then_some(session))
+        Ok(issued.then_some(session))
+    }
+
+    #[tracing::instrument(name = "pg.sessions.enter_platform", skip_all)]
+    async fn enter_platform(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        _repos: AccountRepos<'_>,
+    ) -> Result<Session, IdmError> {
+        let id = Uuid::now_v7();
+        let result = sqlx::query(ENTER_PLATFORM)
+            .bind(user_id)
+            .bind(id)
+            .bind(new_session.token_hash)
+            .bind(new_session.expires_at)
+            .bind(new_session.by)
+            .bind(new_session.verified_password)
+            .execute(&self.pool)
+            .await
+            .map_err(pg_support::map_fk_not_found)?;
+        if result.rows_affected() == 0 {
+            return Err(PASSWORD_CHANGED);
+        }
+        Ok(Session {
+            id,
+            user_id,
+            tenant_id: None,
+        })
     }
 
     #[tracing::instrument(name = "pg.sessions.rotate", skip_all)]

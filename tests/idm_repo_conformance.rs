@@ -9,10 +9,11 @@
 use std::collections::HashMap;
 
 use idm::{
-    AccountRepos, AccountSecurity, DEFAULT_TENANT_ID, IdmError, ListPage, ListResult, MemberKey,
-    MemberRepo, MemberStatus, Membership, NewPhoneUser, NewRole, NewSession, NewTenant, NewUser,
-    OutboxRecord, OutboxRepo, PasswordOrigin, RoleGrant, RoleRepo, RoleScope, SessionRepo,
-    SortDirection, TenantRepo, TenantStatus, UserListFilter, UserListRow, UserRepo, UserSortBy,
+    AccountRepos, AccountSecurity, CredentialFailure, DEFAULT_TENANT_ID, IdmError, ListPage,
+    ListResult, MemberKey, MemberRepo, MemberStatus, Membership, NewPhoneUser, NewRole, NewSession,
+    NewTenant, NewUser, OutboxRecord, OutboxRepo, PasswordOrigin, RoleGrant, RoleRepo, RoleScope,
+    SessionRepo, SortDirection, TenantRepo, TenantStatus, UserListFilter, UserListRow, UserRepo,
+    UserSortBy,
 };
 use serde_json::Value;
 use time::{Duration, OffsetDateTime};
@@ -4466,6 +4467,93 @@ mod idm_tenant_contract {
         assert_eq!(memberships[1].last_used_at, None);
     }
 
+    /// 三个 `enter_*` 建会话时再核对一次密码:没带 hash 的、带的还是那一份的建得成;密码已经换了、账号没有密码、账号已注销
+    /// → `InvalidCredentials(BadPassword)`,会话没建、`last_used_at` 没记。
+    pub(crate) async fn entering_rechecks_the_verified_password(repos: Repos) {
+        let (alice, [acme, _]) = account_in_two_tenants(&repos).await;
+        let phone_user = NewPhoneUser {
+            username: "phone_only",
+            phone: "+8613800000000",
+        };
+        let created = repos
+            .users
+            .create_phone_user_with_membership(phone_user, None, &[], None);
+        let without_password = created.await.unwrap().id;
+        let in_acme = |user_id: Uuid| MemberKey {
+            tenant_id: acme,
+            user_id,
+        };
+        repos
+            .members
+            .add(in_acme(without_password), &[], None)
+            .await
+            .unwrap();
+        let sessions = &repos.sessions;
+        let now = OffsetDateTime::now_utc();
+        let current = repos.users.password_hash(alice).await.unwrap().unwrap();
+        let enter = async |user_id: Uuid, token_hash: &str, verified: Option<&str>| {
+            let tokens = ["latest", "tenant", "platform"].map(|way| format!("{token_hash}-{way}"));
+            let [latest, tenant, platform] = tokens.each_ref().map(|token_hash| {
+                let new_session = NewSession::new(token_hash, now + Duration::hours(1), None);
+                match verified {
+                    None => new_session,
+                    Some(password_hash) => new_session.with_verified_password(password_hash),
+                }
+            });
+            let latest = sessions.enter_latest_tenant(user_id, latest, account_repos(&repos));
+            let latest = latest.await.map(|issued| issued.session);
+            let tenant = sessions.enter_tenant(in_acme(user_id), tenant, account_repos(&repos));
+            let tenant = tenant.await.map(|session| session.expect("是有效成员"));
+            let platform = sessions.enter_platform(user_id, platform, account_repos(&repos));
+            [latest, tenant, platform.await]
+        };
+        let assert_refused = async |case: &str, user_id: Uuid, verified: &str| {
+            let used_at = async || {
+                let membership = repos.members.get(in_acme(user_id)).await.unwrap();
+                membership.unwrap().last_used_at
+            };
+            let before = used_at().await;
+            for entered in enter(user_id, case, Some(verified)).await {
+                assert!(
+                    matches!(
+                        entered,
+                        Err(IdmError::InvalidCredentials(CredentialFailure::BadPassword))
+                    ),
+                    "{case}: {entered:?}"
+                );
+            }
+            for way in ["latest", "tenant", "platform"] {
+                let token_hash = format!("{case}-{way}");
+                let found = sessions.find_active(&token_hash, now).await.unwrap();
+                assert_eq!(found, None, "{case}");
+            }
+            assert_eq!(used_at().await, before, "{case}");
+        };
+
+        let debugged =
+            NewSession::new("token-hash", now, None).with_verified_password("password-hash");
+        assert!(!format!("{debugged:?}").contains("-hash"), "不进日志");
+
+        assert_refused("没有密码", without_password, "h").await;
+        assert_refused("不是那一份", alice, "another-hash").await;
+        for (token_hash, verified) in [("none", None), ("current", Some(current.as_str()))] {
+            let [latest, tenant, platform] = enter(alice, token_hash, verified).await;
+            let (latest, tenant, platform) = (latest.unwrap(), tenant.unwrap(), platform.unwrap());
+            assert_eq!(latest.tenant_id, Some(acme));
+            assert_eq!(tenant.tenant_id, Some(acme));
+            assert_eq!((platform.user_id, platform.tenant_id), (alice, None));
+            let found = sessions
+                .find_active(&format!("{token_hash}-platform"), now)
+                .await
+                .unwrap();
+            assert_eq!(found, Some(platform));
+        }
+        repos.users.update_password(alice, "changed").await.unwrap();
+        assert_refused("刚换过", alice, &current).await;
+        repos.users.soft_delete(alice, None).await.unwrap();
+        assert_refused("已注销", alice, "changed").await;
+    }
+
     /// `access_for_user` = `roles_for_user` + `memberships_for_user`,一次读齐:只有平台角色、只有成员关系、都没有、
     /// 账号不存在都对。
     pub(crate) async fn access_for_user_matches_the_separate_reads(repos: Repos) {
@@ -4924,6 +5012,7 @@ mod idm_tenant_contract {
         switch_tenant_hands_back_the_identity_it_read,
         enter_latest_tenant_picks_the_first_effective_one,
         enter_tenant_only_admits_effective_members,
+        entering_rechecks_the_verified_password,
         access_for_user_matches_the_separate_reads,
     );
 }

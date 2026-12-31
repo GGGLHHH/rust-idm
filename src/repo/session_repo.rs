@@ -1,6 +1,7 @@
 //! 会话仓储端口 [`SessionRepo`]、会话实体 [`Session`],和登录 / 换发会话的进出参([`NewSession`] / [`AccountRepos`] /
 //! [`IssuedSession`] / [`RotatedSession`])。
 
+use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -10,7 +11,7 @@ use uuid::Uuid;
 use super::member_repo::MemberRepo;
 use super::role_repo::RoleRepo;
 use super::user_repo::{User, UserRepo};
-use crate::idm_error::IdmError;
+use crate::idm_error::{CredentialFailure, IdmError};
 use crate::tenant::{MemberKey, Membership};
 
 /// 会话内部实体。`id` 同时作 JWT 的 `jti`。
@@ -38,7 +39,7 @@ impl Session {
 }
 
 /// 要建的会话。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct NewSession<'fields> {
     /// 新 refresh token 的 SHA-256 hash(明文不入库)。
@@ -47,10 +48,23 @@ pub struct NewSession<'fields> {
     pub expires_at: OffsetDateTime,
     /// 审计主体(created_by / updated_by)。
     pub by: Option<&'fields str>,
+    /// 密码登录时:刚才验过的那份密码 hash(库里存的原样)。`None` = 不凭密码(验证码登录、注册、换发)。
+    /// 三个 `enter_*` 建会话时拿它再核对一遍,见 [`SessionRepo::enter_latest_tenant`]。
+    pub verified_password: Option<&'fields str>,
+}
+
+/// 手写 `Debug`:两个 hash 都不进日志。
+impl fmt::Debug for NewSession<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("NewSession")
+            .field("expires_at", &self.expires_at)
+            .field("by", &self.by)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<'fields> NewSession<'fields> {
-    /// 组装。
+    /// 组装,不凭密码(凭密码的再接 [`Self::with_verified_password`])。
     #[must_use]
     pub fn new(
         token_hash: &'fields str,
@@ -61,6 +75,16 @@ impl<'fields> NewSession<'fields> {
             token_hash,
             expires_at,
             by,
+            verified_password: None,
+        }
+    }
+
+    /// 凭密码登录:`password_hash` = 刚才验过的那份 hash。
+    #[must_use]
+    pub fn with_verified_password(self, password_hash: &'fields str) -> Self {
+        Self {
+            verified_password: Some(password_hash),
+            ..self
         }
     }
 }
@@ -90,6 +114,23 @@ impl<'repos> AccountRepos<'repos> {
             users,
             roles,
             members,
+        }
+    }
+
+    /// 凭密码建的会话:账号还在、密码还是刚验过的那份,才放行。
+    async fn recheck_password(
+        self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+    ) -> Result<(), IdmError> {
+        let Some(verified) = new_session.verified_password else {
+            return Ok(());
+        };
+        let current = self.users.password_hash(user_id).await?;
+        if current.as_deref() == Some(verified) {
+            Ok(())
+        } else {
+            Err(IdmError::InvalidCredentials(CredentialFailure::BadPassword))
         }
     }
 
@@ -148,11 +189,11 @@ impl RotatedSession {
 
 /// 会话仓储端口。
 ///
-/// 登录和换发会话的方法(`enter_latest_tenant` / `enter_tenant` / `rotate` / `switch_tenant`)要读写别的仓储管的表,各有一份
+/// 登录和换发会话的方法(`enter_latest_tenant` / `enter_tenant` / `enter_platform` / `rotate` / `switch_tenant`)要读写别的仓储管的表,各有一份
 /// 只用旧方法组合的**默认实现**:自己实现本端口的不写也能用,只是一次要调好几次仓储。PG 实现各覆盖成一条 SQL。
 ///
-/// `rotate` / `switch_tenant` 的默认实现在撤掉旧会话和建新会话之间有空当,保证不了 [`Self::revoke_all`] 里「正在换发的
-/// 也算」那一条:自己实现本端口的要覆盖它们,或者像内存实现那样在外面加锁。
+/// 默认实现的几步之间有空当,保证不了 [`Self::revoke_all`] 里「正在换发的也算」和「正在凭旧密码登录的也算」那两条:自己实现
+/// 本端口的要覆盖它们,或者像内存实现那样在外面加锁。
 #[async_trait]
 pub trait SessionRepo: Send + Sync {
     /// 建会话(refresh token 只落 SHA-256 hash,明文不入库)。返回的 `Session.id` 即 JWT `jti`。
@@ -185,60 +226,42 @@ pub trait SessionRepo: Send + Sync {
     /// `last_used_at`,建会话。一个有效的都没有 → 平台上下文的会话(`membership` 为 `None`)。
     ///
     /// 挑中之后、记 `last_used_at` 之前刚好被并发移出那个租户(PG 上刚好被停用也是)→ 同样按平台上下文建,不让登录
-    /// 失败。不看账号是否存活:调用方刚验过凭据。
+    /// 失败。
+    ///
+    /// `new_session` 带着 [`verified_password`](NewSession::verified_password) 时,**建会话的同时再核对一次**:密码已经不是
+    /// 那一份(验完之后刚好被改掉),或者账号已注销 → `InvalidCredentials(BadPassword)`,什么都不写。验密码要几十毫秒,不核对
+    /// 的话,拿旧密码登录的人只要赶在这个空当里,改密码就赶不走他。不带的不核对、也不看账号是否存活:调用方刚确认过身份。
+    ///
+    /// 「账号已注销」这一条是**尽力而为**:正好和注销同时发生时,PG 上仍可能建出一个会话。它续不了期([`Self::rotate`] 要求账号
+    /// 存活),最多活到 access token 过期。
     async fn enter_latest_tenant(
         &self,
         user_id: Uuid,
         new_session: NewSession<'_>,
         repos: AccountRepos<'_>,
     ) -> Result<IssuedSession, IdmError> {
-        let memberships = repos.members.memberships_for_user(user_id).await?;
-        let membership: Option<Membership> = match memberships.into_iter().next() {
-            None => None,
-            Some(latest) => match repos.members.touch_last_used(latest.key()).await {
-                Ok(()) => Some(latest),
-                Err(IdmError::NotFound) => None,
-                Err(e) => return Err(e),
-            },
-        };
-        let platform_roles = repos.roles.roles_for_user(user_id).await?;
-        let session = self
-            .create(
-                user_id,
-                membership.as_ref().map(|membership| membership.tenant.id),
-                new_session.token_hash,
-                new_session.expires_at,
-                new_session.by,
-            )
-            .await?;
-        Ok(IssuedSession::new(session, platform_roles, membership))
+        enter_latest_tenant_step_by_step(self, user_id, new_session, repos).await
     }
 
     /// **登录进指定租户的原子单元**:`member` 是有效成员(成员 active + 租户 active 且未删)→ 记 `last_used_at`、建会话;
-    /// 不是(含刚好被并发移出)→ `None`,什么都不写。
+    /// 不是(含刚好被并发移出)→ `None`,什么都不写。密码的核对同 [`Self::enter_latest_tenant`],先于成员关系判断。
     async fn enter_tenant(
         &self,
         member: MemberKey,
         new_session: NewSession<'_>,
         repos: AccountRepos<'_>,
     ) -> Result<Option<Session>, IdmError> {
-        if repos.effective_membership(member).await?.is_none() {
-            return Ok(None);
-        }
-        match repos.members.touch_last_used(member).await {
-            Err(IdmError::NotFound) => return Ok(None),
-            other => other?,
-        }
-        let session = self
-            .create(
-                member.user_id,
-                Some(member.tenant_id),
-                new_session.token_hash,
-                new_session.expires_at,
-                new_session.by,
-            )
-            .await?;
-        Ok(Some(session))
+        enter_tenant_step_by_step(self, member, new_session, repos).await
+    }
+
+    /// **登录进平台上下文的原子单元**:建一个不带租户的会话。密码的核对同 [`Self::enter_latest_tenant`]。
+    async fn enter_platform(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<Session, IdmError> {
+        enter_platform_step_by_step(self, user_id, new_session, repos).await
     }
 
     /// **续期的原子单元**:用掉 `token_hash` 的活跃会话,换一个**同租户**的新会话。旧行只标记撤销、不删;账号、平台角色、
@@ -285,7 +308,9 @@ pub trait SessionRepo: Send + Sync {
     /// 撤销用户的所有活跃会话;`except` 排除某会话(改密保留当前)。
     ///
     /// **正在换发的也算**:来撤的时候 [`Self::rotate`] / [`Self::switch_tenant`] 正做到一半,那么这里返回之后,它换出来的会话
-    /// 同样不能再用。否则拿着泄露的 refresh token 不停续期的人,改密码、登出全部都赶不走。`except` 只认 id:它刚好被
+    /// 同样不能再用。否则拿着泄露的 refresh token 不停续期的人,改密码、登出全部都赶不走。
+    ///
+    /// **先改密码、再来撤的,正在凭旧密码登录的也算**:这里返回之后,它建出来的会话同样不能再用。`except` 只认 id:它刚好被
     /// 换掉的话,换出来的那个照撤。
     async fn revoke_all(&self, user_id: Uuid, except: Option<Uuid>) -> Result<(), IdmError>;
 
@@ -294,6 +319,82 @@ pub trait SessionRepo: Send + Sync {
 
     /// 撤销某租户里所有人的活跃会话(停用 / 删除租户时)。幂等。
     async fn revoke_for_tenant(&self, tenant_id: Uuid) -> Result<(), IdmError>;
+}
+
+/// [`SessionRepo::enter_latest_tenant`] 的默认实现,用法同 [`rotate_step_by_step`]。
+pub(super) async fn enter_latest_tenant_step_by_step<S: SessionRepo + ?Sized>(
+    sessions: &S,
+    user_id: Uuid,
+    new_session: NewSession<'_>,
+    repos: AccountRepos<'_>,
+) -> Result<IssuedSession, IdmError> {
+    repos.recheck_password(user_id, new_session).await?;
+    let memberships = repos.members.memberships_for_user(user_id).await?;
+    let membership: Option<Membership> = match memberships.into_iter().next() {
+        None => None,
+        Some(latest) => match repos.members.touch_last_used(latest.key()).await {
+            Ok(()) => Some(latest),
+            Err(IdmError::NotFound) => None,
+            Err(e) => return Err(e),
+        },
+    };
+    let platform_roles = repos.roles.roles_for_user(user_id).await?;
+    let session = sessions
+        .create(
+            user_id,
+            membership.as_ref().map(|membership| membership.tenant.id),
+            new_session.token_hash,
+            new_session.expires_at,
+            new_session.by,
+        )
+        .await?;
+    Ok(IssuedSession::new(session, platform_roles, membership))
+}
+
+/// [`SessionRepo::enter_tenant`] 的默认实现,用法同 [`rotate_step_by_step`]。
+pub(super) async fn enter_tenant_step_by_step<S: SessionRepo + ?Sized>(
+    sessions: &S,
+    member: MemberKey,
+    new_session: NewSession<'_>,
+    repos: AccountRepos<'_>,
+) -> Result<Option<Session>, IdmError> {
+    repos.recheck_password(member.user_id, new_session).await?;
+    if repos.effective_membership(member).await?.is_none() {
+        return Ok(None);
+    }
+    match repos.members.touch_last_used(member).await {
+        Err(IdmError::NotFound) => return Ok(None),
+        other => other?,
+    }
+    let session = sessions
+        .create(
+            member.user_id,
+            Some(member.tenant_id),
+            new_session.token_hash,
+            new_session.expires_at,
+            new_session.by,
+        )
+        .await?;
+    Ok(Some(session))
+}
+
+/// [`SessionRepo::enter_platform`] 的默认实现,用法同 [`rotate_step_by_step`]。
+pub(super) async fn enter_platform_step_by_step<S: SessionRepo + ?Sized>(
+    sessions: &S,
+    user_id: Uuid,
+    new_session: NewSession<'_>,
+    repos: AccountRepos<'_>,
+) -> Result<Session, IdmError> {
+    repos.recheck_password(user_id, new_session).await?;
+    let NewSession {
+        token_hash,
+        expires_at,
+        by,
+        ..
+    } = new_session;
+    sessions
+        .create(user_id, None, token_hash, expires_at, by)
+        .await
 }
 
 /// [`SessionRepo::rotate`] 的默认实现,只用旧方法组合。单拎出来给内存实现用:它要在外面套一把锁。
@@ -428,6 +529,15 @@ impl<T: SessionRepo + ?Sized> SessionRepo for Arc<T> {
         (**self).enter_tenant(member, new_session, repos).await
     }
 
+    async fn enter_platform(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<Session, IdmError> {
+        (**self).enter_platform(user_id, new_session, repos).await
+    }
+
     async fn rotate(
         &self,
         token_hash: &str,
@@ -510,6 +620,15 @@ impl<T: SessionRepo + ?Sized> SessionRepo for Box<T> {
         repos: AccountRepos<'_>,
     ) -> Result<Option<Session>, IdmError> {
         (**self).enter_tenant(member, new_session, repos).await
+    }
+
+    async fn enter_platform(
+        &self,
+        user_id: Uuid,
+        new_session: NewSession<'_>,
+        repos: AccountRepos<'_>,
+    ) -> Result<Session, IdmError> {
+        (**self).enter_platform(user_id, new_session, repos).await
     }
 
     async fn rotate(
